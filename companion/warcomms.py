@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.1.3'
+VERSION = '0.1.4'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -144,18 +144,70 @@ def save_config(cfg):
 
 # ---------------------------------------------------------------- 遊戲模組資料夾
 
-def find_mod_dir(game_dir):
-    """找 <game_dir>/bin/<最新 build>/res_mods/PnFMods/WarComms。"""
+def _resource(*parts):
+    """打包後的內嵌檔案位置（PyInstaller 的 _MEIPASS），開發時則是程式庫內的路徑。"""
+    base = getattr(sys, '_MEIPASS', None)
+    if base:
+        return os.path.join(base, *parts)
+    return os.path.join(HERE, '..', *parts)
+
+
+def latest_build_dir(game_dir):
+    """<game_dir>/bin/ 底下數字最大、且有 res_mods 的資料夾。"""
     if not game_dir:
         return None
-    cands = glob.glob(os.path.join(game_dir, 'bin', '*', 'res_mods', 'PnFMods', 'WarComms'))
-    if not cands:
-        return None
+    best, best_no = None, -1
+    for p in glob.glob(os.path.join(game_dir, 'bin', '*')):
+        name = os.path.basename(p)
+        if name.isdigit() and os.path.isdir(os.path.join(p, 'res_mods')) and int(name) > best_no:
+            best, best_no = p, int(name)
+    return best
 
-    def build_no(p):
-        name = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(p))))
-        return int(name) if name.isdigit() else -1
-    return max(cands, key=build_no)
+
+def install_mod(game_dir):
+    """自動把遊戲內模組放到最新版本資料夾，並補上 PnFModsLoader.py（空的啟用標記檔）。
+    回傳 (模組資料夾, 訊息)。遊戲需在安裝後重新啟動才會載入模組。"""
+    build = latest_build_dir(game_dir)
+    if not build:
+        return None, '找不到遊戲資料夾（請確認遊戲資料夾設定）'
+    res_mods = os.path.join(build, 'res_mods')
+    mod_dir = os.path.join(res_mods, 'PnFMods', 'WarComms')
+    notes = []
+    try:
+        os.makedirs(mod_dir, exist_ok=True)
+        loader = os.path.join(res_mods, 'PnFModsLoader.py')
+        if not os.path.exists(loader):
+            open(loader, 'w').close()
+            notes.append('已建立 PnFModsLoader.py')
+        src = _resource('mod', 'Main.py')
+        if not os.path.exists(src):
+            src = _resource('mod', 'PnFMods', 'WarComms', 'Main.py')
+        dst = os.path.join(mod_dir, 'Main.py')
+        if os.path.exists(src):
+            with open(src, 'rb') as f:
+                data = f.read()
+            old = None
+            if os.path.exists(dst):
+                with open(dst, 'rb') as f:
+                    old = f.read()
+            if old != data:
+                with open(dst, 'wb') as f:
+                    f.write(data)
+                notes.append('已安裝／更新遊戲內模組')
+    except OSError as e:
+        return mod_dir if os.path.isdir(mod_dir) else None, '無法寫入遊戲資料夾：%s' % e
+    msg = ''
+    if notes:
+        msg = '、'.join(notes) + '（若遊戲已開啟，請重新啟動遊戲）'
+    return mod_dir, msg
+
+
+def find_mod_dir(game_dir):
+    build = latest_build_dir(game_dir)
+    if not build:
+        return None
+    d = os.path.join(build, 'res_mods', 'PnFMods', 'WarComms')
+    return d if os.path.isdir(d) else None
 
 
 class GameBridge:
@@ -684,7 +736,7 @@ class App:
         self.role = c.get('role', 'member')
         self.slot = c.get('slot', '').upper() or None
         self.name = c.get('name', '') or ('會長' if self.role == 'commander' else '隊員')
-        mod_dir = find_mod_dir(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
+        mod_dir, install_msg = install_mod(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
         self.bridge = GameBridge(mod_dir)
         self.link = Link(c.get('server', ''), c.get('room', ''), c.get('key', ''),
                          self.name, self.role, self.slot)
@@ -704,7 +756,7 @@ class App:
         self._next_watch = 0
         self.last_cmd = None
         self.connected = False
-        self.notice = ''
+        self.notice = install_msg
         self.console = console
         self.overlay = None
         self.mod_dir = mod_dir

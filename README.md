@@ -16,15 +16,15 @@
 
 **不需要安裝 Python 或任何其他軟體。** 遊戲內模組使用遊戲本身內建的 Python。雲端已部署在 `https://warcomms.scc-cw.workers.dev`。
 
-唯一的前提：遊戲的 `res_mods` 資料夾裡要有 `PnFModsLoader.py`。裝過 Aslain 整合包或 ModStation 的人通常已經有了。如果沒有，裝一次 Aslain 整合包並勾選任一個介面類模組，就會自動放進來。
+## 步驟一：遊戲內模組（自動安裝）
 
-## 步驟一：安裝遊戲內模組（每位使用者）
+**不用手動拖任何檔案。** 每次開啟 WarComms.exe 時，它會自動：
+- 把遊戲內模組放到 `World_of_Warships\bin\<最大數字>\res_mods\PnFMods\WarComms\`
+- 在 `res_mods` 建立 `PnFModsLoader.py`。這是一個空的啟用標記檔，遊戲看到它才會載入 Python 模組。
 
-1. 找到遊戲資料夾 `World_of_Warships\bin\`，裡面有好幾個數字資料夾，選**數字最大**的那個。
-2. 把整個 `mod\PnFMods\WarComms` 資料夾複製到 `World_of_Warships\bin\<最大數字>\res_mods\PnFMods\WarComms`。
-3. 確認 `res_mods` 底下有 `PnFModsLoader.py`。
+遊戲大改版後也會自動裝到新的資料夾。**請先開 WarComms.exe，再開遊戲**；如果遊戲已經開著，第一次安裝後需要重開遊戲。
 
-> 遊戲大改版後數字資料夾會變，需要把 `WarComms` 再複製到新的數字資料夾。
+> 解壓縮出來的 `mod` 資料夾只是備份，一般不需要使用。如果遊戲裝在需要系統管理員權限的位置導致自動安裝失敗，狀態列會顯示原因，這時可手動把 `mod\PnFModsLoader.py` 複製到 `res_mods\`，再把 `mod\PnFMods\WarComms` 複製到 `res_mods\PnFMods\`。
 
 ## 步驟二：執行夥伴程式（每位使用者）
 

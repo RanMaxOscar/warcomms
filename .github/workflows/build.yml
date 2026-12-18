@@ -16,7 +16,7 @@ jobs:
       - name: 安裝套件
         run: pip install pyinstaller websocket-client pystray pillow
       - name: 打包夥伴程式
-        run: pyinstaller --onefile --windowed --name WarComms companion/warcomms.py
+        run: pyinstaller --onefile --windowed --name WarComms --add-data "mod/PnFMods/WarComms/Main.py;mod" companion/warcomms.py
       - name: 組合發佈包
         shell: pwsh
         run: |
