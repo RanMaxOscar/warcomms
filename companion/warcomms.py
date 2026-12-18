@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.1.1'
+VERSION = '0.1.2'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -66,6 +66,8 @@ game_dir = C:\Games\World_of_Warships
 ack = ctrl+numpad0
 ; 關閉 WarComms
 quit = ctrl+alt+end
+; 進入／離開「調整文字位置」模式
+layout = ctrl+alt+home
 
 [reports]
 ; 格式：快捷鍵 = 回報內容 | 類型
@@ -92,10 +94,12 @@ command_seconds = 10
 report_seconds = 40
 font = Microsoft JhengHei
 font_size = 26
-; 位置（0~1，相對螢幕寬高）
-command_y = 0.16
-reports_x = 0.78
-reports_y = 0.30
+; 所有文字的顏色
+color = #ffd54a
+; 各區塊位置（0~1，相對螢幕寬高）；建議用「調整文字位置」模式直接拖曳
+command_pos = 0.5,0.16
+reports_pos = 0.78,0.30
+status_pos = 0.004,0.004
 '''
 
 GAME_DIR_GUESSES = [
@@ -400,72 +404,171 @@ class GameWatcher:
 
 class Overlay:
     TRANSPARENT = '#010203'
+    BOX = '#101418'
 
     def __init__(self, cfg, role):
         import tkinter as tk
         self.tk = tk
+        self.cfg = cfg
         self.role = role
-        ov = cfg['overlay'] if cfg.has_section('overlay') else {}
+        ov = cfg['overlay']
         self.cmd_seconds = float(ov.get('command_seconds', '10'))
         self.report_seconds = float(ov.get('report_seconds', '40'))
+        self.color = ov.get('color', '#ffd54a')        # 所有文字統一顏色
+        self.font = ov.get('font', 'Microsoft JhengHei')
         font_size = int(ov.get('font_size', '26'))
         self.root = tk.Tk()
         self.root.title('WarComms')
         self.root.overrideredirect(True)
         self.root.attributes('-topmost', True)
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        self.root.geometry('%dx%d+0+0' % (sw, sh))
+        self.sw, self.sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.root.geometry('%dx%d+0+0' % (self.sw, self.sh))
         bg = self.TRANSPARENT
         self.root.configure(bg=bg)
         if IS_WIN:
             self.root.attributes('-transparentcolor', bg)
         else:
             self.root.attributes('-alpha', 0.85)
-        font = ov.get('font', 'Microsoft JhengHei')
+        self.layout_mode = False
+        self._visible = True
 
-        # 隊員：畫面中上方的大字指令
-        self.cmd_label = tk.Label(self.root, text='', fg='#ffd54a', bg=bg,
-                                  font=(font, font_size, 'bold'))
-        self.cmd_label.place(relx=0.5, rely=float(ov.get('command_y', '0.16')), anchor='n')
-        self.cmd_sub = tk.Label(self.root, text='', fg='#e6edf3', bg=bg, font=(font, 12))
-        self.cmd_sub.place(relx=0.5, rely=float(ov.get('command_y', '0.16')) + 0.06, anchor='n')
+        # 指令（畫面中上方，無底色）
+        self.cmd_frame = tk.Frame(self.root, bg=bg)
+        self.cmd_label = tk.Label(self.cmd_frame, text='', fg=self.color, bg=bg,
+                                  font=(self.font, font_size, 'bold'))
+        self.cmd_label.pack()
+        self.cmd_sub = tk.Label(self.cmd_frame, text='', fg=self.color, bg=bg, font=(self.font, 12, 'bold'))
+        self.cmd_sub.pack()
 
-        # 會長：右側回報清單
+        # 回報清單（會長）
         self.report_frame = tk.Frame(self.root, bg=bg)
-        self.report_frame.place(relx=float(ov.get('reports_x', '0.78')),
-                                rely=float(ov.get('reports_y', '0.30')), anchor='nw')
         self.report_rows = []
+        self.report_hint = None
 
-        # 狀態列（左上角小字）
-        self.status = tk.Label(self.root, text='', fg='#c9d1d9', bg=bg, font=(font, int(ov.get('status_font_size', '12'))),
+        # 狀態列
+        self.status = tk.Label(self.root, text='', fg=self.color, bg=bg,
+                               font=(self.font, int(ov.get('status_font_size', '12'))),
                                justify='left', anchor='w')
-        self.status.place(x=8, y=4)
+
+        # 各區塊位置：錨點的相對座標（可拖曳，存回 config.ini）
+        self.items = {
+            'command_pos': (self.cmd_frame, 'n', ov.get('command_pos', '0.5,0.16')),
+            'reports_pos': (self.report_frame, 'nw', ov.get('reports_pos', '0.78,0.30')),
+            'status_pos': (self.status, 'nw', ov.get('status_pos', '0.004,0.004')),
+        }
+        for key, (w, anchor, pos) in self.items.items():
+            x, y = self._parse_pos(pos)
+            w.place(relx=x, rely=y, anchor=anchor)
+            self._bind_drag(w, key)
+
+        # 調整模式的控制列
+        self.bar = tk.Frame(self.root, bg=self.BOX)
+        tk.Label(self.bar, text='拖曳黃色文字區塊來調整位置', fg=self.color, bg=self.BOX,
+                 font=(self.font, 12)).pack(side='left', padx=10, pady=6)
+        tk.Button(self.bar, text='完成', command=self.toggle_layout, font=(self.font, 11)).pack(side='left', padx=4)
+        tk.Button(self.bar, text='結束 WarComms', command=self.request_quit,
+                  font=(self.font, 11)).pack(side='left', padx=4)
+        self.quit_requested = False
+
         self.cmd_until = 0
         if IS_WIN:
-            self.root.after(200, self._click_through)
+            self.root.after(200, lambda: self._set_click_through(True))
 
-    def _click_through(self):
-        """讓滑鼠點擊穿透疊加層，不影響遊戲操作。"""
+    @staticmethod
+    def _parse_pos(text):
+        try:
+            x, y = [float(v) for v in text.split(',')]
+            return min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)
+        except ValueError:
+            return 0.5, 0.5
+
+    # ---- 滑鼠穿透 ----
+    def _hwnd(self):
         import ctypes
-        hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+        return ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+
+    def _set_click_through(self, on):
+        """on=True：滑鼠點擊穿透疊加層，不影響遊戲；調整位置時關閉。"""
+        if not IS_WIN:
+            return
+        import ctypes
+        hwnd = self._hwnd()
         GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = -20, 0x80000, 0x20, 0x80
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
-                                            style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)
+        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED | WS_EX_TOOLWINDOW
+        style = (style | WS_EX_TRANSPARENT) if on else (style & ~WS_EX_TRANSPARENT)
+        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
 
-    BOX = '#101418'
+    # ---- 拖曳 ----
+    def _bind_drag(self, widget, key):
+        def press(e, w=widget):
+            if not self.layout_mode:
+                return
+            info = w.place_info()
+            ax = float(info.get('relx', 0)) * self.sw
+            ay = float(info.get('rely', 0)) * self.sh
+            self._drag = (key, e.x_root - ax, e.y_root - ay)
 
-    def _set(self, label, text):
-        label.config(text=text, bg=self.BOX if text else self.TRANSPARENT,
-                     padx=8 if text else 0, pady=2 if text else 0)
+        def motion(e, w=widget):
+            if not self.layout_mode or not getattr(self, '_drag', None) or self._drag[0] != key:
+                return
+            _, dx, dy = self._drag
+            x = min(max((e.x_root - dx) / self.sw, 0.0), 1.0)
+            y = min(max((e.y_root - dy) / self.sh, 0.0), 1.0)
+            w.place_configure(relx=x, rely=y)
 
+        for w in [widget] + list(widget.winfo_children()):
+            w.bind('<ButtonPress-1>', press, add='+')
+            w.bind('<B1-Motion>', motion, add='+')
+
+    def _rebind_children(self):
+        self._bind_drag(self.report_frame, 'reports_pos')
+        self._bind_drag(self.cmd_frame, 'command_pos')
+
+    def toggle_layout(self):
+        self.layout_mode = not self.layout_mode
+        if self.layout_mode:
+            self.set_visible(True, force=True)
+            self._saved_cmd = (self.cmd_label.cget('text'), self.cmd_sub.cget('text'))
+            self.cmd_label.config(text=self.cmd_label.cget('text') or '（指令顯示位置）', bg=self.BOX)
+            self.cmd_sub.config(text=self.cmd_sub.cget('text') or '會長 → 你的位置', bg=self.BOX)
+            self.cmd_frame.config(bg=self.BOX)
+            self.report_hint = self.tk.Label(self.report_frame, text='（回報清單位置）', fg=self.color,
+                                             bg=self.BOX, font=(self.font, 14, 'bold'), padx=6)
+            self.report_hint.pack(anchor='w')
+            self.report_frame.config(bg=self.BOX)
+            self.status.config(bg=self.BOX)
+            self._rebind_children()
+            self.bar.place(relx=0.5, rely=0.5, anchor='center')
+            self._set_click_through(False)
+        else:
+            self.bar.place_forget()
+            if self.report_hint:
+                self.report_hint.destroy()
+                self.report_hint = None
+            t = self.TRANSPARENT
+            for w in (self.cmd_frame, self.cmd_label, self.cmd_sub, self.report_frame, self.status):
+                w.config(bg=t)
+            self.cmd_label.config(text=self._saved_cmd[0])
+            self.cmd_sub.config(text=self._saved_cmd[1])
+            for key, (w, _, _) in self.items.items():
+                info = w.place_info()
+                self.cfg['overlay'][key] = '%.4f,%.4f' % (float(info['relx']), float(info['rely']))
+            save_config(self.cfg)
+            self._set_click_through(True)
+
+    def request_quit(self):
+        self.quit_requested = True
+
+    # ---- 內容 ----
     def show_command(self, text, sub):
-        self._set(self.cmd_label, text)
-        self._set(self.cmd_sub, sub)
+        self.cmd_label.config(text=text)
+        self.cmd_sub.config(text=sub)
         self.cmd_until = time.time() + self.cmd_seconds
 
-    def set_visible(self, visible):
-        if visible != getattr(self, '_visible', True):
+    def set_visible(self, visible, force=False):
+        if self.layout_mode and not force:
+            return
+        if visible != self._visible:
             self._visible = visible
             if visible:
                 self.root.deiconify()
@@ -473,22 +576,24 @@ class Overlay:
             else:
                 self.root.withdraw()
 
-    def add_report(self, text, color):
-        lbl = self.tk.Label(self.report_frame, text=text, fg=color, bg=self.BOX, padx=6,
-                            font=('Microsoft JhengHei', 14, 'bold'), anchor='w', justify='left')
+    def add_report(self, text, color=None):
+        lbl = self.tk.Label(self.report_frame, text=text, fg=self.color,
+                            bg=self.BOX if self.layout_mode else self.TRANSPARENT,
+                            font=(self.font, 14, 'bold'), anchor='w', justify='left')
         lbl.pack(anchor='w')
+        self._bind_drag(self.report_frame, 'reports_pos')
         self.report_rows.append((time.time(), lbl))
         while len(self.report_rows) > 8:
             self.report_rows.pop(0)[1].destroy()
 
     def set_status(self, text):
-        self._set(self.status, text)
+        self.status.config(text=text)
 
     def tick(self):
         now = time.time()
-        if self.cmd_until and now > self.cmd_until:
-            self._set(self.cmd_label, '')
-            self._set(self.cmd_sub, '')
+        if self.cmd_until and now > self.cmd_until and not self.layout_mode:
+            self.cmd_label.config(text='')
+            self.cmd_sub.config(text='')
             self.cmd_until = 0
         keep = []
         for t, lbl in self.report_rows:
@@ -497,6 +602,24 @@ class Overlay:
             else:
                 keep.append((t, lbl))
         self.report_rows = keep
+
+
+def start_tray(on_layout, on_quit):
+    """系統匣圖示：右鍵選單有「調整文字位置」與「結束」。"""
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    img = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((4, 4, 60, 60), fill=(255, 213, 74, 255))
+    d.text((22, 22), 'W', fill=(16, 20, 24, 255))
+    icon = pystray.Icon('WarComms', img, 'WarComms v' + VERSION, menu=pystray.Menu(
+        pystray.MenuItem('調整文字位置', lambda i, it: on_layout(), default=True),
+        pystray.MenuItem('結束 WarComms', lambda i, it: on_quit())))
+    threading.Thread(target=icon.run, daemon=True).start()
+    return icon
 
 
 def beep(kind='cmd'):
@@ -574,6 +697,7 @@ class App:
         keys = cfg['keys'] if cfg.has_section('keys') else {}
         self.ack_key = keys.get('ack', 'ctrl+numpad0')
         self.quit_key = keys.get('quit', 'ctrl+alt+end')
+        self.layout_key = keys.get('layout', 'ctrl+alt+home')
         ov = cfg['overlay'] if cfg.has_section('overlay') else {}
         self.only_with_game = ov.get('only_when_game_focused', 'yes').lower() in ('1', 'yes', 'true', 'on')
         self.exit_with_game = ov.get('exit_with_game', 'yes').lower() in ('1', 'yes', 'true', 'on')
@@ -589,7 +713,8 @@ class App:
     def run(self):
         self.bridge.write_inbox_test()
         self.link.start()
-        bindings = [(self.ack_key, ('ack', None)), (self.quit_key, ('quit', None))]
+        bindings = [(self.ack_key, ('ack', None)), (self.quit_key, ('quit', None)),
+                    (self.layout_key, ('layout', None))]
         if self.role == 'member':
             bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
         start_hotkeys(bindings)
@@ -600,12 +725,16 @@ class App:
                 time.sleep(0.1)
         else:
             self.overlay = Overlay(self.cfg, self.role)
+            self.tray = start_tray(lambda: events.put(('hotkey', ('layout', None))),
+                                   lambda: events.put(('hotkey', ('quit', None))))
             self._loop_tk()
             self.overlay.root.mainloop()
 
     def _loop_tk(self):
         self.pump()
         self.overlay.tick()
+        if self.overlay.quit_requested:
+            self.on_hotkey('quit', None)
         now = time.time()
         if now >= self._next_watch:
             self._next_watch = now + 0.5
@@ -673,9 +802,19 @@ class App:
 
     def on_hotkey(self, action, arg):
         if action == 'quit':
+            try:
+                if getattr(self, 'tray', None):
+                    self.tray.stop()
+                if self.overlay:
+                    if self.overlay.layout_mode:
+                        self.overlay.toggle_layout()  # 先存下位置
+                    self.overlay.root.destroy()
+            finally:
+                os._exit(0)
+        if action == 'layout':
             if self.overlay:
-                self.overlay.root.destroy()
-            os._exit(0)
+                self.overlay.toggle_layout()
+            return
         if action == 'ack':
             if self.role == 'member' and self.last_cmd:
                 self.link.send({'type': 'ack', 'cmdId': self.last_cmd.get('id')})
