@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.3.1'
+VERSION = '0.3.2'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -86,7 +86,7 @@ ctrl+numpad8 = 敵方開煙 | enemy
 [commands]
 ; 會長專用：在遊戲中按快捷鍵直接送出指令（身分選「會長」時才會啟用）
 ; 格式：快捷鍵 = 對象 | 指令內容
-; 對象：ALL（全隊）、DD／CA／BB／CV／SS 或 驅逐／巡洋／戰艦／航艦／潛艇（群組）、或位置名稱（如 BB1）；多個用逗號分隔
+; 對象：ALL（全隊）、DD／CA／BB 或 驅逐／巡洋／戰艦（群組）、或位置名稱（如 BB1）；多個用逗號分隔
 ctrl+numpad1 = ALL | 推進
 ctrl+numpad2 = ALL | 撤退
 ctrl+numpad3 = ALL | 守住目前位置
@@ -385,8 +385,6 @@ GROUP_ALIASES = {
     'DD': 'DD', '驅逐': 'DD', '驅': 'DD',
     'CA': 'CA', 'CL': 'CA', '巡洋': 'CA', '巡': 'CA',
     'BB': 'BB', '戰艦': 'BB', '戰': 'BB',
-    'CV': 'CV', '航艦': 'CV', '航母': 'CV', '航': 'CV',
-    'SS': 'SS', '潛艇': 'SS', '潛': 'SS',
 }
 
 
@@ -811,7 +809,7 @@ def setup_dialog(cfg):
     root.attributes('-topmost', True)
     fields = {}
     rows = [('server', '伺服器網址'), ('room', '房號'), ('key', '房間密碼'),
-            ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（例如 BB1；會長留空）'),
+            ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（DD1～7、CA1～7、BB1～7；會長留空）'),
             ('game_dir', '遊戲資料夾（含 bin 的那層）')]
     for i, (k, label) in enumerate(rows):
         ttk.Label(root, text=label).grid(row=i, column=0, sticky='w', padx=8, pady=4)

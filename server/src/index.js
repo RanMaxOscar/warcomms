@@ -11,18 +11,18 @@
 
 import PANEL_HTML from './panel.html';
 
-const DEFAULT_SLOTS = ['DD1', 'DD2', 'CA1', 'CA2', 'BB1', 'BB2', 'CV1'];
+// DD、CA/CL、BB 各 7 個位置（公會戰不使用 CV、SS）
+const DEFAULT_SLOTS = ['DD', 'CA', 'BB'].flatMap((c) => [1, 2, 3, 4, 5, 6, 7].map((n) => c + n));
+const OLD_DEFAULT = 'DD1,DD2,CA1,CA2,BB1,BB2,CV1';
 
 // 群組：位置名稱以這些字開頭就歸入該群組（支援中文）
 const GROUP_PREFIXES = {
   DD: ['DD', '驅逐', '驅'],
   CA: ['CA', 'CL', '巡洋', '巡'],
   BB: ['BB', '戰艦', '戰'],
-  CV: ['CV', '航艦', '航母', '航'],
-  SS: ['SS', '潛艇', '潛'],
 };
 // 遊戲回報的艦種 → 群組代號
-const SHIP_CLASS = { DESTROYER: 'DD', CRUISER: 'CA', BATTLESHIP: 'BB', AIRCARRIER: 'CV', SUBMARINE: 'SS' };
+const SHIP_CLASS = { DESTROYER: 'DD', CRUISER: 'CA', BATTLESHIP: 'BB' };
 
 
 export default {
@@ -55,6 +55,7 @@ export class Room {
   async config() {
     let cfg = await this.state.storage.get('cfg');
     if (!cfg) cfg = { key: null, slots: DEFAULT_SLOTS };
+    if (cfg.slots && cfg.slots.join(',') === OLD_DEFAULT) cfg.slots = DEFAULT_SLOTS; // 舊版預設自動升級
     return cfg;
   }
 
@@ -129,7 +130,7 @@ export class Room {
       const slots = (Array.isArray(msg.slots) ? msg.slots : [])
         .map((s) => String(s).toUpperCase().slice(0, 8))
         .filter(Boolean)
-        .slice(0, 12);
+        .slice(0, 21);
       const cfg = await this.config();
       cfg.slots = slots.length ? slots : DEFAULT_SLOTS;
       await this.state.storage.put('cfg', cfg);

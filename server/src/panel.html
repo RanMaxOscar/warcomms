@@ -51,6 +51,7 @@
   .hint { color: var(--muted); font-size: 12px; }
   .hidden { display: none !important; }
   textarea { width: 100%; min-height: 140px; }
+  .grouphead { width: 56px; color: var(--muted); font-size: 13px; align-self: center; }
 </style>
 </head>
 <body>
@@ -80,7 +81,7 @@
     <div>
       <section>
         <h2>1. 選擇對象（可多選）</h2>
-        <div class="row" id="slots"></div>
+        <div class="row" id="slots" style="display:block"></div>
         <div class="row" id="groups"></div>
       </section>
       <section style="margin-top:12px">
@@ -104,7 +105,7 @@
 
   <section id="editor" class="hidden" style="margin:0 12px 12px">
     <h2>編輯位置與指令</h2>
-    <label class="hint">位置清單（以逗號分隔，最多 12 個；位置名稱開頭用 DD/CA/BB/CV/SS 或「驅逐／巡洋／戰艦／航艦／潛艇」可自動分組）</label>
+    <label class="hint">位置清單（以逗號分隔，最多 21 個；位置名稱開頭用 DD/CA/CL/BB 或「驅逐／巡洋／戰艦」可自動分組）</label>
     <input id="slotEdit" style="width:100%;margin:6px 0 12px">
     <label class="hint">指令清單（一行一個）</label>
     <textarea id="cmdEdit"></textarea>
@@ -117,10 +118,13 @@
 <script>
 const DEFAULT_CMDS = ['推進', '撤退', '守住目前位置', '去搶 A 點', '去搶 B 點', '去搶 C 點',
   '集火最近的 BB', '集火最近的 DD', '開煙', '散開，避免被集火', '跟緊 BB1', '回防'];
-const GROUPS = ['DD', 'CA', 'BB', 'CV', 'SS'];
-const GROUP_PREFIXES = { DD: ['DD', '驅逐', '驅'], CA: ['CA', 'CL', '巡洋', '巡'], BB: ['BB', '戰艦', '戰'],
-  CV: ['CV', '航艦', '航母', '航'], SS: ['SS', '潛艇', '潛'] };
-const GROUP_NAMES = { DD: '驅逐', CA: '巡洋', BB: '戰艦', CV: '航艦', SS: '潛艇' };
+const GROUPS = ['DD', 'CA', 'BB'];
+const GROUP_PREFIXES = { DD: ['DD', '驅逐', '驅'], CA: ['CA', 'CL', '巡洋', '巡'], BB: ['BB', '戰艦', '戰'] };
+const GROUP_LABEL = { DD: 'DD', CA: 'CA/CL', BB: 'BB' };
+let showEmpty = false;
+function groupOf(slot) {
+  return GROUPS.find((g) => GROUP_PREFIXES[g].some((p) => slot.startsWith(p))) || null;
+}
 let ROOM = '', KEY = '';
 const $ = (id) => document.getElementById(id);
 
@@ -181,26 +185,46 @@ function display(slot, fallbackName) {
 }
 
 function renderTargets() {
+  // 依艦種分三列；預設只顯示已認領的位置，避免 21 個按鈕太擠
   const box = $('slots'); box.innerHTML = '';
-  for (const s of slots) {
-    const b = document.createElement('button');
-    const who = whoIn(s);
-    const mm = memberOf(s);
-    // 大字顯示暱稱（會長認人最直覺），小字顯示位置
-    if (who) {
-      const sub = escapeHtml(s);
-      b.innerHTML = `${escapeHtml(who)}<span class="who">${sub}</span>`;
-    } else {
-      b.innerHTML = `${escapeHtml(s)}<span class="who">未認領</span>`;
-    }
-    if (!who) b.classList.add('empty');
-    if (selected.has(s)) b.classList.add('sel');
-    b.onclick = () => toggle(s);
-    box.appendChild(b);
+  const rows = {};
+  // 隊員自己填了清單外的位置（例如 CL1）也要顯示
+  const all = [...slots, ...members.map((m) => m.slot).filter((x) => x && !slots.includes(x))];
+  for (const s of all) {
+    const g = groupOf(s) || '其他';
+    (rows[g] = rows[g] || []).push(s);
   }
+  const order = [...GROUPS, '其他'].filter((g) => rows[g]);
+  for (const g of order) {
+    const row = document.createElement('div'); row.className = 'row'; row.style.marginBottom = '6px';
+    const head = document.createElement('div'); head.className = 'grouphead';
+    head.textContent = g === '其他' ? '其他' : GROUP_LABEL[g];
+    row.appendChild(head);
+    let shown = 0;
+    for (const s of rows[g]) {
+      const who = whoIn(s);
+      if (!who && !showEmpty && !selected.has(s)) continue;
+      const b = document.createElement('button');
+      // 大字顯示暱稱（會長認人最直覺），小字顯示位置
+      b.innerHTML = who ? `${escapeHtml(who)}<span class="who">${escapeHtml(s)}</span>`
+                        : `${escapeHtml(s)}<span class="who">未認領</span>`;
+      if (!who) b.classList.add('empty');
+      if (selected.has(s)) b.classList.add('sel');
+      b.onclick = () => toggle(s);
+      row.appendChild(b); shown++;
+    }
+    if (!shown) {
+      const e = document.createElement('span'); e.className = 'hint'; e.textContent = '（尚無人認領）';
+      row.appendChild(e);
+    }
+    box.appendChild(row);
+  }
+  const t = document.createElement('button'); t.className = 'small';
+  t.textContent = showEmpty ? '隱藏未認領位置' : '顯示全部位置';
+  t.onclick = () => { showEmpty = !showEmpty; renderTargets(); };
+  box.appendChild(t);
   const g = $('groups'); g.innerHTML = '';
-  const present = GROUPS.filter((x) => slots.some((s) => GROUP_PREFIXES[x].some((p) => s.startsWith(p))));
-  for (const x of present) g.appendChild(targetBtn('GROUP:' + x, `全體 ${x}（${GROUP_NAMES[x]}）`));
+  for (const x of GROUPS.filter((x) => rows[x])) g.appendChild(targetBtn('GROUP:' + x, `全體 ${GROUP_LABEL[x]}`));
   g.appendChild(targetBtn('ALL', '全隊'));
 }
 
