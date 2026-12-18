@@ -187,13 +187,26 @@ function whoIn(slot) {
   const mm = members.find((x) => x.slot === slot);
   return mm ? mm.name : '';
 }
+function memberOf(slot) { return members.find((x) => x.slot === slot) || null; }
+// 顯示名稱：有船名時「船名（暱稱）」，否則「位置（暱稱）」
+function display(slot, fallbackName) {
+  const mm = memberOf(slot);
+  const nm = (mm && mm.name) || fallbackName || '';
+  if (mm && mm.ship) return `${mm.ship}${nm ? '（' + nm + '）' : ''}`;
+  return `${slot || '?'}${nm ? '（' + nm + '）' : ''}`;
+}
 
 function renderTargets() {
   const box = $('slots'); box.innerHTML = '';
   for (const s of slots) {
     const b = document.createElement('button');
     const who = whoIn(s);
-    b.innerHTML = `${s}<span class="who">${who ? escapeHtml(who) : '未認領'}</span>`;
+    const mm = memberOf(s);
+    if (mm && mm.ship) {
+      b.innerHTML = `${escapeHtml(mm.ship)}<span class="who">${escapeHtml(who)}・${escapeHtml(s)}</span>`;
+    } else {
+      b.innerHTML = `${escapeHtml(s)}<span class="who">${who ? escapeHtml(who) : '未認領'}</span>`;
+    }
     if (!who) b.classList.add('empty');
     if (selected.has(s)) b.classList.add('sel');
     b.onclick = () => toggle(s);
@@ -249,8 +262,8 @@ function renderSent() {
   const items = Object.values(sentMap).sort((a, b) => b.ts - a.ts).slice(0, 15);
   for (const m of items) {
     const d = document.createElement('div'); d.className = 'item';
-    const acks = [...m.acks];
-    const pending = (m.delivered || []).filter((s) => s && !m.acks.has(s));
+    const acks = [...m.acks].map((s) => display(s));
+    const pending = (m.delivered || []).filter((s) => s && !m.acks.has(s)).map((s) => display(s));
     d.innerHTML = `<div class="meta">${time(m.ts)} → ${escapeHtml(label(m.to))}（送達 ${m.delivered.length} 人）</div>
       <div class="main">${escapeHtml(m.text)}</div>
       <div class="acks">${acks.length ? '已收到：' + acks.join('、') : ''}${pending.length ? '<span class="hint">　未回覆：' + pending.join('、') + '</span>' : ''}</div>`;
@@ -261,8 +274,8 @@ function renderSent() {
 function addReport(m) {
   const d = document.createElement('div');
   d.className = 'item ' + (m.kind || '');
-  d.innerHTML = `<div class="meta">${time(m.ts)}　${escapeHtml(m.name || '')}</div>
-    <div class="main">${escapeHtml(m.slot || '?')}${m.grid ? `<span class="grid">${escapeHtml(m.grid)}</span>` : '　'}${escapeHtml(m.text)}</div>`;
+  d.innerHTML = `<div class="meta">${time(m.ts)}　位置 ${escapeHtml(m.slot || '?')}</div>
+    <div class="main">${escapeHtml(m.ship ? m.ship + '（' + (m.name || '') + '）' : display(m.slot, m.name))}${m.grid ? `<span class="grid">${escapeHtml(m.grid)}</span>` : '　'}${escapeHtml(m.text)}</div>`;
   const box = $('reports');
   box.insertBefore(d, box.firstChild);
   while (box.children.length > 40) box.removeChild(box.lastChild);

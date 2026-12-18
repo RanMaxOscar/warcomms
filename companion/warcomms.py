@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.2.0'
+VERSION = '0.2.1'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -323,6 +323,7 @@ class Link:
     def _on_open(self, ws):
         self.connected = True
         events.put(('conn', True))
+        events.put(('reconnected', None))
         if self.role == 'member' and self.slot:
             self.send({'type': 'claim', 'slot': self.slot, 'name': self.name})
 
@@ -968,6 +969,8 @@ class App:
                 break
             if kind == 'conn':
                 self.connected = data
+            elif kind == 'reconnected':
+                self._sent_ship = None
             elif kind == 'status':
                 self.notice = data
                 self.log(data)
@@ -991,7 +994,9 @@ class App:
             beep('cmd')
         elif t == 'report':
             grid = (' ' + m['grid']) if m.get('grid') else ''
-            text = '%s%s　%s' % (m.get('slot') or '?', grid, m.get('text', ''))
+            who = ('%s（%s）' % (m['ship'], m.get('name', ''))) if m.get('ship') else (
+                '%s（%s）' % (m.get('slot') or '?', m.get('name', '')))
+            text = '%s%s　%s' % (who, grid, m.get('text', ''))
             color = {'danger': '#ff6b6b', 'help': '#ffb020', 'enemy': '#c084fc',
                      'status': '#4ade80'}.get(m.get('kind'), '#e6edf3')
             self.ui_report(text, color)
@@ -999,7 +1004,7 @@ class App:
         elif t == 'cmd_sent':
             self.ui_report('已送出 → %s' % m.get('text', ''), '#60a5fa')
         elif t == 'ack':
-            self.ui_report('%s 收到' % (m.get('slot') or '?'), '#4ade80')
+            self.ui_report('%s 收到' % (m.get('ship') or m.get('slot') or '?'), '#4ade80')
         elif t == 'brief':
             self.brief_seconds = float(m.get('seconds') or 8)
             self.link.fetch_brief(m.get('id'))
@@ -1052,6 +1057,23 @@ class App:
             self.overlay.add_report(text, color)
         self.log('【回報】' + text)
 
+    def sync_ship(self):
+        """把遊戲內模組讀到的自己船名與艦種告訴雲端，會長面板就能顯示「船名（暱稱）」。"""
+        if self.role != 'member' or not self.connected:
+            return
+        now = time.time()
+        if now < getattr(self, '_next_ship', 0):
+            return
+        self._next_ship = now + 1.0
+        me = next((a for a in (self.bridge.team() or []) if a.get('self')), None)
+        if not me or not me.get('ship'):
+            return
+        cur = (me.get('ship'), me.get('shipType'))
+        if cur != getattr(self, '_sent_ship', None):
+            if self.link.send({'type': 'ship', 'ship': cur[0], 'shipType': cur[1]}):
+                self._sent_ship = cur
+                self.ship = cur[0]
+
     def refresh_hp(self):
         if not self.overlay:
             return
@@ -1093,6 +1115,7 @@ class App:
         text = '　'.join(parts)
         if self.overlay:
             self.overlay.set_status(text)
+        self.sync_ship()
         self.refresh_hp()
 
     def log(self, text):

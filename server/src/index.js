@@ -21,6 +21,8 @@ const GROUP_PREFIXES = {
   CV: ['CV', '航艦', '航母', '航'],
   SS: ['SS', '潛艇', '潛'],
 };
+// 遊戲回報的艦種 → 群組代號
+const SHIP_CLASS = { DESTROYER: 'DD', CRUISER: 'CA', BATTLESHIP: 'BB', AIRCARRIER: 'CV', SUBMARINE: 'SS' };
 const MAX_BRIEF_BYTES = 1_500_000;
 
 export default {
@@ -119,6 +121,16 @@ export class Room {
       return;
     }
 
+    if (msg.type === 'ship' && info.role === 'member') {
+      // 夥伴程式從遊戲內模組讀到的自己船名與艦種
+      info.ship = msg.ship ? String(msg.ship).slice(0, 40) : null;
+      const t = String(msg.shipType || '').toUpperCase().replace(/[^A-Z]/g, '');
+      info.shipClass = SHIP_CLASS[t] || null;
+      ws.serializeAttachment(info);
+      await this.broadcastRoster();
+      return;
+    }
+
     if (msg.type === 'slots' && info.role === 'commander') {
       const slots = (Array.isArray(msg.slots) ? msg.slots : [])
         .map((s) => String(s).toUpperCase().slice(0, 8))
@@ -146,7 +158,7 @@ export class Room {
       let delivered = [];
       for (const s of this.sockets()) {
         if (s.info.role !== 'member') continue;
-        if (matches(to, s.info.slot)) {
+        if (matches(to, s.info.slot, s.info.shipClass)) {
           safeSend(s.ws, out);
           delivered.push(s.info.slot);
         }
@@ -164,6 +176,7 @@ export class Room {
         grid: msg.grid ? String(msg.grid).slice(0, 4) : null,
         slot: info.slot,
         name: info.name,
+        ship: info.ship || null,
         ts: now,
       };
       if (!out.text) return;
@@ -172,7 +185,7 @@ export class Room {
     }
 
     if (msg.type === 'ack' && info.role === 'member') {
-      this.toCommanders({ type: 'ack', cmdId: String(msg.cmdId || ''), slot: info.slot, name: info.name, ts: now });
+      this.toCommanders({ type: 'ack', cmdId: String(msg.cmdId || ''), slot: info.slot, name: info.name, ship: info.ship || null, ts: now });
       return;
     }
 
@@ -246,7 +259,7 @@ export class Room {
     const cfg = await this.config();
     const members = this.sockets()
       .filter((s) => s.info.role === 'member')
-      .map((s) => ({ slot: s.info.slot, name: s.info.name }));
+      .map((s) => ({ slot: s.info.slot, name: s.info.name, ship: s.info.ship || null, shipClass: s.info.shipClass || null }));
     const commanders = this.sockets().filter((s) => s.info.role === 'commander').length;
     const roster = { type: 'roster', slots: cfg.slots, members, commanders };
     for (const s of this.sockets()) safeSend(s.ws, roster);
@@ -270,12 +283,17 @@ export class Room {
   }
 }
 
-function matches(to, slot) {
-  if (!slot) return to.includes('ALL');
+function matches(to, slot, shipClass) {
+  if (!slot) return to.includes('ALL') || (shipClass && to.includes('GROUP:' + shipClass));
   for (const t of to) {
     if (t === 'ALL') return true;
     if (t === slot) return true;
     if (t.startsWith('GROUP:')) {
+      // 有遊戲回報的艦種時以艦種為準，否則看位置名稱開頭
+      if (shipClass) {
+        if (t.slice(6) === shipClass) return true;
+        continue;
+      }
       const prefixes = GROUP_PREFIXES[t.slice(6)] || [t.slice(6)];
       if (prefixes.some((p) => slot.startsWith(p))) return true;
     }
