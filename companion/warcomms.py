@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -812,7 +812,6 @@ def setup_dialog(cfg):
     fields = {}
     rows = [('server', '伺服器網址'), ('room', '房號'), ('key', '房間密碼'),
             ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（例如 BB1；會長留空）'),
-            ('ship', '船名（選填；遊戲讀不到時顯示這個）'),
             ('game_dir', '遊戲資料夾（含 bin 的那層）')]
     for i, (k, label) in enumerate(rows):
         ttk.Label(root, text=label).grid(row=i, column=0, sticky='w', padx=8, pady=4)
@@ -851,7 +850,6 @@ class App:
         self.role = c.get('role', 'member')
         self.slot = c.get('slot', '').upper() or None
         self.name = c.get('name', '') or ('會長' if self.role == 'commander' else '隊員')
-        self.manual_ship = c.get('ship', '').strip()
         self.game_dir = cfg['game'].get('game_dir', '') if cfg.has_section('game') else ''
         mod_dir, install_msg = install_mod(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
         self.bridge = GameBridge(mod_dir)
@@ -958,8 +956,9 @@ class App:
         t = m.get('type')
         if t == 'cmd':
             self.last_cmd = m
-            target = '、'.join('全隊' if x == 'ALL' else ('全體 ' + x[6:] if x.startswith('GROUP:') else x)
-                              for x in m.get('to', []))
+            # 直接指定自己位置的指令顯示「我」，群組與全隊照原樣顯示
+            target = '、'.join('全隊' if x == 'ALL' else ('全體 ' + x[6:] if x.startswith('GROUP:') else (
+                '我' if self.slot and x == self.slot else x)) for x in m.get('to', []))
             sub = '%s → %s　（%s 回覆收到）' % (m.get('from', '會長'), target, self.ack_key)
             self.ui_command(m.get('text', ''), sub)
             beep('cmd')
@@ -1037,8 +1036,6 @@ class App:
             cur = (me.get('ship'), me.get('shipType'))
         elif arena:
             cur = (arena['ship'], arena['shipType'])   # 不需模組：從遊戲錄影資訊讀取
-        elif self.manual_ship:
-            cur = (self.manual_ship, None)   # 遊戲內模組讀不到時，用使用者自己填的船名
         else:
             return
         if cur != getattr(self, '_sent_ship', None):

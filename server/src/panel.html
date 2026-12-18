@@ -186,9 +186,9 @@ function renderTargets() {
     const b = document.createElement('button');
     const who = whoIn(s);
     const mm = memberOf(s);
-    // 大字顯示暱稱（會長認人最直覺），小字顯示位置與船名
+    // 大字顯示暱稱（會長認人最直覺），小字顯示位置
     if (who) {
-      const sub = [s, mm && mm.ship].filter(Boolean).map(escapeHtml).join('・');
+      const sub = escapeHtml(s);
       b.innerHTML = `${escapeHtml(who)}<span class="who">${sub}</span>`;
     } else {
       b.innerHTML = `${escapeHtml(s)}<span class="who">未認領</span>`;
