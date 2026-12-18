@@ -188,12 +188,11 @@ function whoIn(slot) {
   return mm ? mm.name : '';
 }
 function memberOf(slot) { return members.find((x) => x.slot === slot) || null; }
-// 顯示名稱：有船名時「船名（暱稱）」，否則「位置（暱稱）」
+// 顯示名稱：「暱稱（位置）」
 function display(slot, fallbackName) {
   const mm = memberOf(slot);
   const nm = (mm && mm.name) || fallbackName || '';
-  if (mm && mm.ship) return `${mm.ship}${nm ? '（' + nm + '）' : ''}`;
-  return `${slot || '?'}${nm ? '（' + nm + '）' : ''}`;
+  return nm ? `${nm}（${slot || '?'}）` : (slot || '?');
 }
 
 function renderTargets() {
@@ -202,10 +201,12 @@ function renderTargets() {
     const b = document.createElement('button');
     const who = whoIn(s);
     const mm = memberOf(s);
-    if (mm && mm.ship) {
-      b.innerHTML = `${escapeHtml(mm.ship)}<span class="who">${escapeHtml(who)}・${escapeHtml(s)}</span>`;
+    // 大字顯示暱稱（會長認人最直覺），小字顯示位置與船名
+    if (who) {
+      const sub = [s, mm && mm.ship].filter(Boolean).map(escapeHtml).join('・');
+      b.innerHTML = `${escapeHtml(who)}<span class="who">${sub}</span>`;
     } else {
-      b.innerHTML = `${escapeHtml(s)}<span class="who">${who ? escapeHtml(who) : '未認領'}</span>`;
+      b.innerHTML = `${escapeHtml(s)}<span class="who">未認領</span>`;
     }
     if (!who) b.classList.add('empty');
     if (selected.has(s)) b.classList.add('sel');
@@ -275,7 +276,7 @@ function addReport(m) {
   const d = document.createElement('div');
   d.className = 'item ' + (m.kind || '');
   d.innerHTML = `<div class="meta">${time(m.ts)}　位置 ${escapeHtml(m.slot || '?')}</div>
-    <div class="main">${escapeHtml(m.ship ? m.ship + '（' + (m.name || '') + '）' : display(m.slot, m.name))}${m.grid ? `<span class="grid">${escapeHtml(m.grid)}</span>` : '　'}${escapeHtml(m.text)}</div>`;
+    <div class="main">${escapeHtml(display(m.slot, m.name))}${m.grid ? `<span class="grid">${escapeHtml(m.grid)}</span>` : '　'}${escapeHtml(m.text)}</div>`;
   const box = $('reports');
   box.insertBefore(d, box.firstChild);
   while (box.children.length > 40) box.removeChild(box.lastChild);

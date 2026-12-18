@@ -921,7 +921,7 @@ def setup_dialog(cfg):
     root.attributes('-topmost', True)
     fields = {}
     rows = [('server', '伺服器網址'), ('room', '房號'), ('key', '房間密碼'),
-            ('name', '暱稱'), ('slot', '位置（例如 BB1；會長留空）'),
+            ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（例如 BB1；會長留空）'),
             ('ship', '船名（選填；遊戲讀不到時顯示這個）'),
             ('game_dir', '遊戲資料夾（含 bin 的那層）')]
     for i, (k, label) in enumerate(rows):
@@ -1081,8 +1081,7 @@ class App:
             beep('cmd')
         elif t == 'report':
             grid = (' ' + m['grid']) if m.get('grid') else ''
-            who = ('%s（%s）' % (m['ship'], m.get('name', ''))) if m.get('ship') else (
-                '%s（%s）' % (m.get('slot') or '?', m.get('name', '')))
+            who = '%s（%s）' % (m.get('name') or '?', m.get('slot') or '?')
             text = '%s%s　%s' % (who, grid, m.get('text', ''))
             color = {'danger': '#ff6b6b', 'help': '#ffb020', 'enemy': '#c084fc',
                      'status': '#4ade80'}.get(m.get('kind'), '#e6edf3')
@@ -1091,7 +1090,7 @@ class App:
         elif t == 'cmd_sent':
             self.ui_report('已送出 → %s' % m.get('text', ''), '#60a5fa')
         elif t == 'ack':
-            self.ui_report('%s 收到' % (m.get('ship') or m.get('slot') or '?'), '#4ade80')
+            self.ui_report('%s 收到' % (m.get('name') or m.get('slot') or '?'), '#4ade80')
         elif t == 'brief':
             self.brief_seconds = float(m.get('seconds') or 8)
             self.link.fetch_brief(m.get('id'))
