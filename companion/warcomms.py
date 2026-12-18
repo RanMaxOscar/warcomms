@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.2.2'
+VERSION = '0.2.3'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -237,6 +237,87 @@ def find_mod_dir(game_dir):
         return None
     d = os.path.join(build, 'res_mods', 'PnFMods', 'WarComms')
     return d if os.path.isdir(d) else None
+
+
+# ---------------------------------------------------------------- 遊戲錄影資訊（不需模組）
+
+SHIP_CLASS_LETTER = {'D': 'Destroyer', 'C': 'Cruiser', 'B': 'Battleship', 'A': 'AirCarrier', 'S': 'Submarine'}
+
+
+def parse_vehicle_code(code):
+    """'PJSD012-Shimakaze-1943' → ('Shimakaze', 'Destroyer')。"""
+    parts = (code or '').split('-')
+    if len(parts) < 2 or len(parts[0]) < 4:
+        return None, None
+    name = parts[1].replace('_', ' ')
+    return name, SHIP_CLASS_LETTER.get(parts[0][3].upper())
+
+
+def read_arena_ship(game_dir):
+    """讀遊戲開戰時寫在 replays 資料夾的 tempArenaInfo.json，取得「自己」的船名與艦種。
+    這是遊戲為了錄影本來就會寫出的檔案；只取自己的船，不讀其他玩家。"""
+    if not game_dir:
+        return None
+    path = os.path.join(game_dir, 'replays', 'tempArenaInfo.json')
+    try:
+        if time.time() - os.path.getmtime(path) > 40 * 60:
+            return None
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        return None
+    name, cls = parse_vehicle_code(info.get('playerVehicle'))
+    if not name:
+        return None
+    return {'ship': name, 'shipType': cls, 'map': info.get('mapDisplayName')}
+
+
+def engine_config_path(game_dir):
+    build = latest_build_dir(game_dir)
+    if not build:
+        return None
+    p = os.path.join(build, 'res', 'engine_config.xml')
+    return p if os.path.exists(p) else None
+
+
+def replays_enabled(game_dir):
+    """True／False；找不到設定檔時回傳 None。"""
+    p = engine_config_path(game_dir)
+    if not p:
+        return None
+    try:
+        with open(p, 'r', encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return None
+    import re
+    m = re.search(r'<replays>(.*?)</replays>', text, re.S)
+    return bool(m and re.search(r'<isEnabled>\s*true\s*</isEnabled>', m.group(1), re.I))
+
+
+def enable_replays(game_dir):
+    """依 Wargaming 官方客服文件的方法開啟錄影（在 engine_config.xml 的 <replays> 內加 isEnabled），
+    會先備份原檔。回傳訊息字串。"""
+    import re
+    import shutil
+    p = engine_config_path(game_dir)
+    if not p:
+        return '找不到 engine_config.xml'
+    with open(p, 'r', encoding='utf-8', errors='replace') as f:
+        text = f.read()
+    m = re.search(r'<replays>(.*?)</replays>', text, re.S)
+    if not m:
+        return 'engine_config.xml 格式不符，請依官方說明手動開啟'
+    inner = m.group(1)
+    if re.search(r'<isEnabled>.*?</isEnabled>', inner, re.S):
+        inner = re.sub(r'<isEnabled>.*?</isEnabled>', '<isEnabled>true</isEnabled>', inner, flags=re.S)
+    else:
+        inner = inner + '<isEnabled>true</isEnabled>'
+    shutil.copyfile(p, p + '.warcomms.bak')
+    text = text[:m.start(1)] + inner + text[m.end(1):]
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(text)
+    return '已開啟遊戲錄影（重新啟動遊戲後生效）'
 
 
 class GameBridge:
@@ -797,7 +878,7 @@ class Overlay:
         self.report_rows = keep
 
 
-def start_tray(on_layout, on_quit):
+def start_tray(on_layout, on_quit, on_replays=None):
     """系統匣圖示：右鍵選單有「調整文字位置」與「結束」。"""
     try:
         import pystray
@@ -810,6 +891,7 @@ def start_tray(on_layout, on_quit):
     d.text((22, 22), 'W', fill=(16, 20, 24, 255))
     icon = pystray.Icon('WarComms', img, 'WarComms v' + VERSION, menu=pystray.Menu(
         pystray.MenuItem('調整文字位置', lambda i, it: on_layout(), default=True),
+        pystray.MenuItem('開啟遊戲錄影（自動讀船名用）', lambda i, it: on_replays and on_replays()),
         pystray.MenuItem('結束 WarComms', lambda i, it: on_quit())))
     threading.Thread(target=icon.run, daemon=True).start()
     return icon
@@ -880,6 +962,8 @@ class App:
         self.slot = c.get('slot', '').upper() or None
         self.name = c.get('name', '') or ('會長' if self.role == 'commander' else '隊員')
         self.manual_ship = c.get('ship', '').strip()
+        self.game_dir = cfg['game'].get('game_dir', '') if cfg.has_section('game') else ''
+        self.replays_on = replays_enabled(self.game_dir)
         mod_dir, install_msg = install_mod(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
         self.bridge = GameBridge(mod_dir)
         self.link = Link(c.get('server', ''), c.get('room', ''), c.get('key', ''),
@@ -932,7 +1016,8 @@ class App:
         else:
             self.overlay = Overlay(self.cfg, self.role)
             self.tray = start_tray(lambda: events.put(('hotkey', ('layout', None))),
-                                   lambda: events.put(('hotkey', ('quit', None))))
+                                   lambda: events.put(('hotkey', ('quit', None))),
+                                   lambda: events.put(('hotkey', ('replays', None))))
             self._loop_tk()
             self.overlay.root.mainloop()
 
@@ -1033,6 +1118,13 @@ class App:
             ok = self.link.send({'type': 'cmd', 'id': '%x' % int(time.time() * 1000), 'text': text, 'to': targets})
             self.notice = ('已送出：%s → %s' % (text, target_label(targets))) if ok else '尚未連線，指令未送出'
             return
+        if action == 'replays':
+            try:
+                self.notice = enable_replays(self.game_dir)
+            except OSError as e:
+                self.notice = '無法修改設定檔：%s' % e
+            self.replays_on = replays_enabled(self.game_dir)
+            return
         if action == 'layout':
             if self.overlay:
                 self.overlay.toggle_layout()
@@ -1068,8 +1160,11 @@ class App:
             return
         self._next_ship = now + 1.0
         me = next((a for a in (self.bridge.team() or []) if a.get('self')), None)
+        arena = read_arena_ship(self.game_dir)
         if me and me.get('ship'):
             cur = (me.get('ship'), me.get('shipType'))
+        elif arena:
+            cur = (arena['ship'], arena['shipType'])   # 不需模組：從遊戲錄影資訊讀取
         elif self.manual_ship:
             cur = (self.manual_ship, None)   # 遊戲內模組讀不到時，用使用者自己填的船名
         else:
@@ -1113,6 +1208,10 @@ class App:
                  '格位：' + (grid or '—')]
         if not self.mod_dir:
             parts.append('找不到遊戲內模組資料夾（請檢查 game_dir）')
+        if self.role == 'member' and self.replays_on is False:
+            parts.append('遊戲錄影未開啟（系統匣選單可開啟，用於自動讀船名）')
+        if not self.mod_dir:
+            pass
         elif not probe:
             parts.append('遊戲內模組：未載入')
         else:
