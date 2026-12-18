@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.2.3'
+VERSION = '0.3.0'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -114,12 +114,9 @@ command_pos = 0.5,0.16
 reports_pos = 0.78,0.30
 status_pos = 0.004,0.004
 hp_pos = 0.004,0.30
-brief_pos = 0.5,0.26
 ; 友軍血量面板：commander（只有會長顯示）、all（所有人）、off（關閉）
 show_hp_panel = commander
 hp_font_size = 13
-; 簡報卡寬度（相對螢幕寬度）
-brief_width = 0.32
 '''
 
 GAME_DIR_GUESSES = [
@@ -272,54 +269,6 @@ def read_arena_ship(game_dir):
     return {'ship': name, 'shipType': cls, 'map': info.get('mapDisplayName')}
 
 
-def engine_config_path(game_dir):
-    build = latest_build_dir(game_dir)
-    if not build:
-        return None
-    p = os.path.join(build, 'res', 'engine_config.xml')
-    return p if os.path.exists(p) else None
-
-
-def replays_enabled(game_dir):
-    """True／False；找不到設定檔時回傳 None。"""
-    p = engine_config_path(game_dir)
-    if not p:
-        return None
-    try:
-        with open(p, 'r', encoding='utf-8', errors='replace') as f:
-            text = f.read()
-    except OSError:
-        return None
-    import re
-    m = re.search(r'<replays>(.*?)</replays>', text, re.S)
-    return bool(m and re.search(r'<isEnabled>\s*true\s*</isEnabled>', m.group(1), re.I))
-
-
-def enable_replays(game_dir):
-    """依 Wargaming 官方客服文件的方法開啟錄影（在 engine_config.xml 的 <replays> 內加 isEnabled），
-    會先備份原檔。回傳訊息字串。"""
-    import re
-    import shutil
-    p = engine_config_path(game_dir)
-    if not p:
-        return '找不到 engine_config.xml'
-    with open(p, 'r', encoding='utf-8', errors='replace') as f:
-        text = f.read()
-    m = re.search(r'<replays>(.*?)</replays>', text, re.S)
-    if not m:
-        return 'engine_config.xml 格式不符，請依官方說明手動開啟'
-    inner = m.group(1)
-    if re.search(r'<isEnabled>.*?</isEnabled>', inner, re.S):
-        inner = re.sub(r'<isEnabled>.*?</isEnabled>', '<isEnabled>true</isEnabled>', inner, flags=re.S)
-    else:
-        inner = inner + '<isEnabled>true</isEnabled>'
-    shutil.copyfile(p, p + '.warcomms.bak')
-    text = text[:m.start(1)] + inner + text[m.end(1):]
-    with open(p, 'w', encoding='utf-8') as f:
-        f.write(text)
-    return '已開啟遊戲錄影（重新啟動遊戲後生效）'
-
-
 class GameBridge:
     """與遊戲內模組透過檔案交換資料。"""
 
@@ -419,20 +368,6 @@ class Link:
             events.put(('msg', json.loads(raw)))
         except ValueError:
             pass
-
-    def fetch_brief(self, brief_id):
-        """背景下載簡報卡圖片。"""
-        from urllib.parse import urlencode
-        from urllib.request import urlopen, Request
-
-        def work():
-            url = '%s/brief/%s/%s?%s' % (self.http_base, self.room, brief_id, urlencode({'key': self.key}))
-            try:
-                with urlopen(Request(url, headers={'User-Agent': 'WarComms/' + VERSION}), timeout=10) as r:
-                    events.put(('brief_img', r.read()))
-            except Exception as e:
-                events.put(('status', '簡報卡下載失敗：%s' % e))
-        threading.Thread(target=work, daemon=True).start()
 
     def send(self, obj):
         try:
@@ -668,12 +603,6 @@ class Overlay:
         # 友軍血量面板
         self.hp_label = tk.Label(self.root, text='', fg=self.color, bg=bg, justify='left', anchor='nw',
                                  font=(self.font, int(ov.get('hp_font_size', '13')), 'bold'))
-        # 地圖簡報卡
-        self.brief_label = tk.Label(self.root, bg=bg, bd=0)
-        self.brief_until = 0
-        self.brief_width = float(ov.get('brief_width', '0.32'))
-        self._brief_photo = None
-
         # 狀態列（維持黑底白字）
         self.status = tk.Label(self.root, text='', fg=ov.get('status_color', '#e6edf3'), bg=self.BOX, padx=8, pady=2,
                                font=(self.font, int(ov.get('status_font_size', '12'))),
@@ -685,7 +614,6 @@ class Overlay:
             'reports_pos': (self.report_frame, 'nw', ov.get('reports_pos', '0.78,0.30')),
             'status_pos': (self.status, 'nw', ov.get('status_pos', '0.004,0.004')),
             'hp_pos': (self.hp_label, 'nw', ov.get('hp_pos', '0.004,0.30')),
-            'brief_pos': (self.brief_label, 'n', ov.get('brief_pos', '0.5,0.26')),
         }
         for key, (w, anchor, pos) in self.items.items():
             x, y = self._parse_pos(pos)
@@ -769,9 +697,6 @@ class Overlay:
             self.report_frame.config(bg=self.BOX)
             self._saved_hp = self.hp_label.cget('text')
             self.hp_label.config(text=self._saved_hp or '（血量面板位置）\n85%  隊友A\n40%  隊友B', bg=self.BOX)
-            if not self._brief_photo:
-                self.brief_label.config(text='（簡報卡位置）', fg=self.color, bg=self.BOX,
-                                        font=(self.font, 16, 'bold'), width=24, height=8)
             self._rebind_children()
             self.bar.place(relx=0.5, rely=0.5, anchor='center')
             self._set_click_through(False)
@@ -784,8 +709,6 @@ class Overlay:
             for w in (self.cmd_frame, self.cmd_label, self.cmd_sub, self.report_frame, self.hp_label):
                 w.config(bg=t)
             self.hp_label.config(text=self._saved_hp)
-            if not self._brief_photo:
-                self.brief_label.config(text='', bg=t, width=0, height=0)
             self.cmd_label.config(text=self._saved_cmd[0])
             self.cmd_sub.config(text=self._saved_cmd[1])
             for key, (w, _, _) in self.items.items():
@@ -831,44 +754,12 @@ class Overlay:
         if not self.layout_mode and self.hp_label.cget('text') != text:
             self.hp_label.config(text=text)
 
-    def show_brief(self, data, seconds):
-        try:
-            import io
-            from PIL import Image
-            try:
-                from PIL import ImageTk
-            except ImportError:
-                ImageTk = None
-            img = Image.open(io.BytesIO(data)).convert('RGB')
-            w = max(int(self.sw * self.brief_width), 120)
-            if img.width > w:
-                img = img.resize((w, int(img.height * w / img.width)))
-            try:
-                self._brief_photo = ImageTk.PhotoImage(img)
-            except Exception:
-                import base64
-                out = io.BytesIO()
-                img.save(out, 'PNG')
-                self._brief_photo = self.tk.PhotoImage(data=base64.b64encode(out.getvalue()))
-        except Exception:
-            try:
-                self._brief_photo = self.tk.PhotoImage(data=data)
-            except Exception:
-                return False
-        self.brief_label.config(image=self._brief_photo, text='', width=0, height=0)
-        self.brief_until = time.time() + seconds
-        return True
-
     def tick(self):
         now = time.time()
         if self.cmd_until and now > self.cmd_until and not self.layout_mode:
             self.cmd_label.config(text='')
             self.cmd_sub.config(text='')
             self.cmd_until = 0
-        if self.brief_until and now > self.brief_until and not self.layout_mode:
-            self.brief_label.config(image='')
-            self._brief_photo = None
-            self.brief_until = 0
         keep = []
         for t, lbl in self.report_rows:
             if now - t > self.report_seconds:
@@ -878,7 +769,7 @@ class Overlay:
         self.report_rows = keep
 
 
-def start_tray(on_layout, on_quit, on_replays=None):
+def start_tray(on_layout, on_quit):
     """系統匣圖示：右鍵選單有「調整文字位置」與「結束」。"""
     try:
         import pystray
@@ -891,7 +782,6 @@ def start_tray(on_layout, on_quit, on_replays=None):
     d.text((22, 22), 'W', fill=(16, 20, 24, 255))
     icon = pystray.Icon('WarComms', img, 'WarComms v' + VERSION, menu=pystray.Menu(
         pystray.MenuItem('調整文字位置', lambda i, it: on_layout(), default=True),
-        pystray.MenuItem('開啟遊戲錄影（自動讀船名用）', lambda i, it: on_replays and on_replays()),
         pystray.MenuItem('結束 WarComms', lambda i, it: on_quit())))
     threading.Thread(target=icon.run, daemon=True).start()
     return icon
@@ -963,7 +853,6 @@ class App:
         self.name = c.get('name', '') or ('會長' if self.role == 'commander' else '隊員')
         self.manual_ship = c.get('ship', '').strip()
         self.game_dir = cfg['game'].get('game_dir', '') if cfg.has_section('game') else ''
-        self.replays_on = replays_enabled(self.game_dir)
         mod_dir, install_msg = install_mod(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
         self.bridge = GameBridge(mod_dir)
         self.link = Link(c.get('server', ''), c.get('room', ''), c.get('key', ''),
@@ -988,7 +877,6 @@ class App:
         self.exit_with_game = ov.get('exit_with_game', 'yes').lower() in ('1', 'yes', 'true', 'on')
         hp_mode = ov.get('show_hp_panel', 'commander').lower()
         self.show_hp = hp_mode in ('all', 'yes', 'on') or (hp_mode == 'commander' and self.role == 'commander')
-        self.brief_seconds = 8
         self.watcher = GameWatcher()
         self._next_watch = 0
         self.last_cmd = None
@@ -1016,8 +904,7 @@ class App:
         else:
             self.overlay = Overlay(self.cfg, self.role)
             self.tray = start_tray(lambda: events.put(('hotkey', ('layout', None))),
-                                   lambda: events.put(('hotkey', ('quit', None))),
-                                   lambda: events.put(('hotkey', ('replays', None))))
+                                   lambda: events.put(('hotkey', ('quit', None))))
             self._loop_tk()
             self.overlay.root.mainloop()
 
@@ -1065,9 +952,6 @@ class App:
                 self.on_message(data)
             elif kind == 'hotkey':
                 self.on_hotkey(*data)
-            elif kind == 'brief_img':
-                if self.overlay and not self.overlay.show_brief(data, self.brief_seconds):
-                    self.notice = '簡報卡圖片無法顯示'
         self.refresh_status()
 
     def on_message(self, m):
@@ -1091,10 +975,6 @@ class App:
             self.ui_report('已送出 → %s' % m.get('text', ''), '#60a5fa')
         elif t == 'ack':
             self.ui_report('%s 收到' % (m.get('name') or m.get('slot') or '?'), '#4ade80')
-        elif t == 'brief':
-            self.brief_seconds = float(m.get('seconds') or 8)
-            self.link.fetch_brief(m.get('id'))
-            self.log('【簡報卡】' + m.get('name', ''))
         elif t == 'claimed':
             self.notice = '已認領位置 %s' % m.get('slot')
         elif t == 'error':
@@ -1116,13 +996,6 @@ class App:
             targets, text = arg
             ok = self.link.send({'type': 'cmd', 'id': '%x' % int(time.time() * 1000), 'text': text, 'to': targets})
             self.notice = ('已送出：%s → %s' % (text, target_label(targets))) if ok else '尚未連線，指令未送出'
-            return
-        if action == 'replays':
-            try:
-                self.notice = enable_replays(self.game_dir)
-            except OSError as e:
-                self.notice = '無法修改設定檔：%s' % e
-            self.replays_on = replays_enabled(self.game_dir)
             return
         if action == 'layout':
             if self.overlay:
@@ -1159,7 +1032,7 @@ class App:
             return
         self._next_ship = now + 1.0
         me = next((a for a in (self.bridge.team() or []) if a.get('self')), None)
-        arena = read_arena_ship(self.game_dir)
+        arena = read_arena_ship(self.game_dir)  # 若玩家自己有開遊戲錄影，順便讀船名
         if me and me.get('ship'):
             cur = (me.get('ship'), me.get('shipType'))
         elif arena:
@@ -1207,8 +1080,6 @@ class App:
                  '格位：' + (grid or '—')]
         if not self.mod_dir:
             parts.append('找不到遊戲內模組資料夾（請檢查 game_dir）')
-        if self.role == 'member' and self.replays_on is False:
-            parts.append('遊戲錄影未開啟（系統匣選單可開啟，用於自動讀船名）')
         if not self.mod_dir:
             pass
         elif not probe:

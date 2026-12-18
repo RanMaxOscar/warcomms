@@ -4,7 +4,7 @@
 //   - 記錄位置清單（DD1、BB1…）與誰認領了哪個位置
 //   - 指令：會長 → 指定位置／群組／全隊的隊員
 //   - 回報、收到確認：隊員 → 只送給會長
-// 不保存任何戰況歷史。房間設定（位置清單、密碼）與簡報卡圖片會保留。
+// 不保存任何戰況歷史。房間設定（位置清單、密碼）會保留。
 //
 // 連線：wss://<你的網址>/ws/<房號>?role=commander|member&key=<房間密碼>&name=<暱稱>&slot=<位置>
 // 網頁面板：https://<你的網址>/
@@ -23,7 +23,7 @@ const GROUP_PREFIXES = {
 };
 // 遊戲回報的艦種 → 群組代號
 const SHIP_CLASS = { DESTROYER: 'DD', CRUISER: 'CA', BATTLESHIP: 'BB', AIRCARRIER: 'CV', SUBMARINE: 'SS' };
-const MAX_BRIEF_BYTES = 1_500_000;
+
 
 export default {
   async fetch(request, env) {
@@ -32,11 +32,6 @@ export default {
       return new Response(PANEL_HTML, {
         headers: { 'content-type': 'text/html; charset=utf-8' },
       });
-    }
-    const b = url.pathname.match(/^\/brief\/([A-Za-z0-9_-]{3,32})(?:\/([a-z0-9]{1,16}))?$/);
-    if (b) {
-      const id = env.ROOMS.idFromName(b[1].toUpperCase());
-      return env.ROOMS.get(id).fetch(request);
     }
     const m = url.pathname.match(/^\/ws\/([A-Za-z0-9_-]{3,32})$/);
     if (m) {
@@ -69,7 +64,6 @@ export class Room {
 
   async fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname.startsWith('/brief/')) return this.handleBrief(request, url);
     const role = url.searchParams.get('role') === 'commander' ? 'commander' : 'member';
     const key = (url.searchParams.get('key') || '').slice(0, 64);
     const name = (url.searchParams.get('name') || '').slice(0, 24) || (role === 'commander' ? '會長' : '隊員');
@@ -189,64 +183,9 @@ export class Room {
       return;
     }
 
-    if (msg.type === 'brief_show' && info.role === 'commander') {
-      const list = (await this.state.storage.get('briefs')) || [];
-      const card = list.find((x) => x.id === String(msg.id || ''));
-      if (!card) return;
-      const out = { type: 'brief', id: card.id, name: card.name, seconds: Math.min(Math.max(Number(msg.seconds) || 8, 2), 60), ts: now };
-      for (const s of this.sockets()) safeSend(s.ws, out);
-      return;
-    }
-
-    if (msg.type === 'brief_list' && info.role === 'commander') {
-      safeSend(ws, { type: 'briefs', list: (await this.state.storage.get('briefs')) || [] });
-      return;
-    }
-
     if (msg.type === 'ping') {
       safeSend(ws, { type: 'pong', ts: now });
     }
-  }
-
-  // ---- 地圖簡報卡：會長上傳圖片，推送時全隊疊加層顯示 ----
-  async handleBrief(request, url) {
-    const cfg = await this.config();
-    const key = url.searchParams.get('key') || '';
-    if (cfg.key === null || cfg.key !== key) return new Response('房間密碼錯誤', { status: 403 });
-    const briefId = url.pathname.split('/')[3];
-    const list = (await this.state.storage.get('briefs')) || [];
-    if (request.method === 'GET' && !briefId) {
-      return Response.json(list);
-    }
-    if (request.method === 'GET') {
-      const data = await this.state.storage.get('brief:' + briefId);
-      if (!data) return new Response('找不到', { status: 404 });
-      const meta = list.find((x) => x.id === briefId) || {};
-      return new Response(data, { headers: { 'content-type': meta.type || 'image/jpeg', 'cache-control': 'private, max-age=3600' } });
-    }
-    const role = url.searchParams.get('role');
-    if (role !== 'commander') return new Response('只有會長可以修改簡報卡', { status: 403 });
-    if (request.method === 'POST') {
-      const buf = await request.arrayBuffer();
-      if (buf.byteLength === 0 || buf.byteLength > MAX_BRIEF_BYTES) return new Response('圖片太大', { status: 413 });
-      if (list.length >= 30) return new Response('簡報卡最多 30 張', { status: 400 });
-      const id = Date.now().toString(36);
-      const name = (url.searchParams.get('name') || '未命名').slice(0, 30);
-      const type = (request.headers.get('content-type') || 'image/jpeg').slice(0, 40);
-      await this.state.storage.put('brief:' + id, buf);
-      list.push({ id, name, type, size: buf.byteLength });
-      await this.state.storage.put('briefs', list);
-      this.toCommanders({ type: 'briefs', list });
-      return Response.json({ id });
-    }
-    if (request.method === 'DELETE' && briefId) {
-      await this.state.storage.delete('brief:' + briefId);
-      const next = list.filter((x) => x.id !== briefId);
-      await this.state.storage.put('briefs', next);
-      this.toCommanders({ type: 'briefs', list: next });
-      return Response.json({ ok: true });
-    }
-    return new Response('不支援', { status: 405 });
   }
 
   toCommanders(obj) {
