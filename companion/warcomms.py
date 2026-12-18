@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.1.2'
+VERSION = '0.1.3'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -445,8 +445,8 @@ class Overlay:
         self.report_rows = []
         self.report_hint = None
 
-        # 狀態列
-        self.status = tk.Label(self.root, text='', fg=self.color, bg=bg,
+        # 狀態列（維持黑底白字）
+        self.status = tk.Label(self.root, text='', fg=ov.get('status_color', '#e6edf3'), bg=self.BOX, padx=8, pady=2,
                                font=(self.font, int(ov.get('status_font_size', '12'))),
                                justify='left', anchor='w')
 
@@ -536,7 +536,6 @@ class Overlay:
                                              bg=self.BOX, font=(self.font, 14, 'bold'), padx=6)
             self.report_hint.pack(anchor='w')
             self.report_frame.config(bg=self.BOX)
-            self.status.config(bg=self.BOX)
             self._rebind_children()
             self.bar.place(relx=0.5, rely=0.5, anchor='center')
             self._set_click_through(False)
@@ -546,7 +545,7 @@ class Overlay:
                 self.report_hint.destroy()
                 self.report_hint = None
             t = self.TRANSPARENT
-            for w in (self.cmd_frame, self.cmd_label, self.cmd_sub, self.report_frame, self.status):
+            for w in (self.cmd_frame, self.cmd_label, self.cmd_sub, self.report_frame):
                 w.config(bg=t)
             self.cmd_label.config(text=self._saved_cmd[0])
             self.cmd_sub.config(text=self._saved_cmd[1])
