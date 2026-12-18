@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.1.4'
+VERSION = '0.2.0'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -83,6 +83,19 @@ ctrl+numpad6 = 我血量低，準備撤 | help
 ctrl+numpad7 = 我已就位 | status
 ctrl+numpad8 = 敵方開煙 | enemy
 
+[commands]
+; 會長專用：在遊戲中按快捷鍵直接送出指令（身分選「會長」時才會啟用）
+; 格式：快捷鍵 = 對象 | 指令內容
+; 對象：ALL（全隊）、DD／CA／BB／CV／SS 或 驅逐／巡洋／戰艦／航艦／潛艇（群組）、或位置名稱（如 BB1）；多個用逗號分隔
+ctrl+numpad1 = ALL | 推進
+ctrl+numpad2 = ALL | 撤退
+ctrl+numpad3 = ALL | 守住目前位置
+ctrl+numpad4 = DD | DD 前出開光
+ctrl+numpad5 = ALL | 集火最近的 BB
+ctrl+numpad6 = ALL | 集火最近的 DD
+ctrl+numpad7 = ALL | 散開，避免被集火
+ctrl+numpad8 = BB | BB 往前壓
+
 [overlay]
 ; 只在遊戲視窗位於前景時顯示疊加層（yes / no）
 only_when_game_focused = yes
@@ -100,6 +113,13 @@ color = #ffd54a
 command_pos = 0.5,0.16
 reports_pos = 0.78,0.30
 status_pos = 0.004,0.004
+hp_pos = 0.004,0.30
+brief_pos = 0.5,0.26
+; 友軍血量面板：commander（只有會長顯示）、all（所有人）、off（關閉）
+show_hp_panel = commander
+hp_font_size = 13
+; 簡報卡寬度（相對螢幕寬度）
+brief_width = 0.32
 '''
 
 GAME_DIR_GUESSES = [
@@ -128,6 +148,15 @@ def load_config():
         with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
             f.write(DEFAULT_CONFIG)
     cfg.read(CONFIG_PATH, encoding='utf-8')
+    # 舊版設定檔缺少的區段，用內建預設補上（例如新加入的 [commands]）
+    defaults = configparser.ConfigParser(interpolation=None)
+    defaults.optionxform = str
+    defaults.read_string(DEFAULT_CONFIG)
+    for sec in defaults.sections():
+        if not cfg.has_section(sec):
+            cfg.add_section(sec)
+            for k, v in defaults[sec].items():
+                cfg[sec][k] = v
     if cfg.has_section('game'):
         gd = cfg['game'].get('game_dir', '')
         if not os.path.isdir(os.path.join(gd, 'bin')):
@@ -246,6 +275,15 @@ class GameBridge:
     def probe(self):
         return self._read_json('probe.json')
 
+    def team(self):
+        """友軍血量清單；不在戰鬥中或資料過舊（> 3 秒）回傳 None。"""
+        t = self._read_json('team.json')
+        if not t or not t.get('inBattle'):
+            return None
+        if time.time() - float(t.get('ts') or 0) > 3:
+            return None
+        return t.get('allies') or []
+
 
 # ---------------------------------------------------------------- 雲端連線
 
@@ -259,6 +297,8 @@ class Link:
         from urllib.parse import urlencode
         q = urlencode({'role': role, 'key': key, 'name': name, 'slot': slot or ''})
         self.url = '%s/ws/%s?%s' % (base, room.upper(), q)
+        self.http_base = server.rstrip('/')
+        self.room, self.key = room.upper(), key
         self.role, self.slot, self.name = role, slot, name
         self.ws = None
         self.connected = False
@@ -298,6 +338,20 @@ class Link:
         except ValueError:
             pass
 
+    def fetch_brief(self, brief_id):
+        """背景下載簡報卡圖片。"""
+        from urllib.parse import urlencode
+        from urllib.request import urlopen, Request
+
+        def work():
+            url = '%s/brief/%s/%s?%s' % (self.http_base, self.room, brief_id, urlencode({'key': self.key}))
+            try:
+                with urlopen(Request(url, headers={'User-Agent': 'WarComms/' + VERSION}), timeout=10) as r:
+                    events.put(('brief_img', r.read()))
+            except Exception as e:
+                events.put(('status', '簡報卡下載失敗：%s' % e))
+        threading.Thread(target=work, daemon=True).start()
+
     def send(self, obj):
         try:
             if self.ws and self.connected:
@@ -306,6 +360,38 @@ class Link:
         except Exception:
             pass
         return False
+
+
+# ---------------------------------------------------------------- 指令對象
+
+GROUP_ALIASES = {
+    'DD': 'DD', '驅逐': 'DD', '驅': 'DD',
+    'CA': 'CA', 'CL': 'CA', '巡洋': 'CA', '巡': 'CA',
+    'BB': 'BB', '戰艦': 'BB', '戰': 'BB',
+    'CV': 'CV', '航艦': 'CV', '航母': 'CV', '航': 'CV',
+    'SS': 'SS', '潛艇': 'SS', '潛': 'SS',
+}
+
+
+def parse_targets(text):
+    """'ALL'／'全隊' → ['ALL']；'DD'／'驅逐' → ['GROUP:DD']；其他視為位置名稱。可用逗號分隔多個。"""
+    out = []
+    for t in text.replace('，', ',').split(','):
+        t = t.strip().upper()
+        if not t:
+            continue
+        if t in ('ALL', '全隊', '全體'):
+            out.append('ALL')
+        elif t in GROUP_ALIASES:
+            out.append('GROUP:' + GROUP_ALIASES[t])
+        else:
+            out.append(t)
+    return out or ['ALL']
+
+
+def target_label(targets):
+    return '、'.join('全隊' if x == 'ALL' else ('全體 ' + x[6:] if x.startswith('GROUP:') else x)
+                    for x in targets)
 
 
 # ---------------------------------------------------------------- 全域快捷鍵（Windows）
@@ -497,6 +583,15 @@ class Overlay:
         self.report_rows = []
         self.report_hint = None
 
+        # 友軍血量面板
+        self.hp_label = tk.Label(self.root, text='', fg=self.color, bg=bg, justify='left', anchor='nw',
+                                 font=(self.font, int(ov.get('hp_font_size', '13')), 'bold'))
+        # 地圖簡報卡
+        self.brief_label = tk.Label(self.root, bg=bg, bd=0)
+        self.brief_until = 0
+        self.brief_width = float(ov.get('brief_width', '0.32'))
+        self._brief_photo = None
+
         # 狀態列（維持黑底白字）
         self.status = tk.Label(self.root, text='', fg=ov.get('status_color', '#e6edf3'), bg=self.BOX, padx=8, pady=2,
                                font=(self.font, int(ov.get('status_font_size', '12'))),
@@ -507,6 +602,8 @@ class Overlay:
             'command_pos': (self.cmd_frame, 'n', ov.get('command_pos', '0.5,0.16')),
             'reports_pos': (self.report_frame, 'nw', ov.get('reports_pos', '0.78,0.30')),
             'status_pos': (self.status, 'nw', ov.get('status_pos', '0.004,0.004')),
+            'hp_pos': (self.hp_label, 'nw', ov.get('hp_pos', '0.004,0.30')),
+            'brief_pos': (self.brief_label, 'n', ov.get('brief_pos', '0.5,0.26')),
         }
         for key, (w, anchor, pos) in self.items.items():
             x, y = self._parse_pos(pos)
@@ -588,6 +685,11 @@ class Overlay:
                                              bg=self.BOX, font=(self.font, 14, 'bold'), padx=6)
             self.report_hint.pack(anchor='w')
             self.report_frame.config(bg=self.BOX)
+            self._saved_hp = self.hp_label.cget('text')
+            self.hp_label.config(text=self._saved_hp or '（血量面板位置）\n85%  隊友A\n40%  隊友B', bg=self.BOX)
+            if not self._brief_photo:
+                self.brief_label.config(text='（簡報卡位置）', fg=self.color, bg=self.BOX,
+                                        font=(self.font, 16, 'bold'), width=24, height=8)
             self._rebind_children()
             self.bar.place(relx=0.5, rely=0.5, anchor='center')
             self._set_click_through(False)
@@ -597,8 +699,11 @@ class Overlay:
                 self.report_hint.destroy()
                 self.report_hint = None
             t = self.TRANSPARENT
-            for w in (self.cmd_frame, self.cmd_label, self.cmd_sub, self.report_frame):
+            for w in (self.cmd_frame, self.cmd_label, self.cmd_sub, self.report_frame, self.hp_label):
                 w.config(bg=t)
+            self.hp_label.config(text=self._saved_hp)
+            if not self._brief_photo:
+                self.brief_label.config(text='', bg=t, width=0, height=0)
             self.cmd_label.config(text=self._saved_cmd[0])
             self.cmd_sub.config(text=self._saved_cmd[1])
             for key, (w, _, _) in self.items.items():
@@ -640,12 +745,48 @@ class Overlay:
     def set_status(self, text):
         self.status.config(text=text)
 
+    def set_hp(self, text):
+        if not self.layout_mode and self.hp_label.cget('text') != text:
+            self.hp_label.config(text=text)
+
+    def show_brief(self, data, seconds):
+        try:
+            import io
+            from PIL import Image
+            try:
+                from PIL import ImageTk
+            except ImportError:
+                ImageTk = None
+            img = Image.open(io.BytesIO(data)).convert('RGB')
+            w = max(int(self.sw * self.brief_width), 120)
+            if img.width > w:
+                img = img.resize((w, int(img.height * w / img.width)))
+            try:
+                self._brief_photo = ImageTk.PhotoImage(img)
+            except Exception:
+                import base64
+                out = io.BytesIO()
+                img.save(out, 'PNG')
+                self._brief_photo = self.tk.PhotoImage(data=base64.b64encode(out.getvalue()))
+        except Exception:
+            try:
+                self._brief_photo = self.tk.PhotoImage(data=data)
+            except Exception:
+                return False
+        self.brief_label.config(image=self._brief_photo, text='', width=0, height=0)
+        self.brief_until = time.time() + seconds
+        return True
+
     def tick(self):
         now = time.time()
         if self.cmd_until and now > self.cmd_until and not self.layout_mode:
             self.cmd_label.config(text='')
             self.cmd_sub.config(text='')
             self.cmd_until = 0
+        if self.brief_until and now > self.brief_until and not self.layout_mode:
+            self.brief_label.config(image='')
+            self._brief_photo = None
+            self.brief_until = 0
         keep = []
         for t, lbl in self.report_rows:
             if now - t > self.report_seconds:
@@ -745,6 +886,12 @@ class App:
             for hk, val in cfg['reports'].items():
                 text, _, kind = val.partition('|')
                 self.reports.append((hk, text.strip(), (kind.strip() or 'info')))
+        self.commands = []  # 會長快捷鍵：(hotkey, [targets], text)
+        if cfg.has_section('commands'):
+            for hk, val in cfg['commands'].items():
+                target, _, text = val.partition('|')
+                if text.strip():
+                    self.commands.append((hk, parse_targets(target), text.strip()))
         keys = cfg['keys'] if cfg.has_section('keys') else {}
         self.ack_key = keys.get('ack', 'ctrl+numpad0')
         self.quit_key = keys.get('quit', 'ctrl+alt+end')
@@ -752,6 +899,9 @@ class App:
         ov = cfg['overlay'] if cfg.has_section('overlay') else {}
         self.only_with_game = ov.get('only_when_game_focused', 'yes').lower() in ('1', 'yes', 'true', 'on')
         self.exit_with_game = ov.get('exit_with_game', 'yes').lower() in ('1', 'yes', 'true', 'on')
+        hp_mode = ov.get('show_hp_panel', 'commander').lower()
+        self.show_hp = hp_mode in ('all', 'yes', 'on') or (hp_mode == 'commander' and self.role == 'commander')
+        self.brief_seconds = 8
         self.watcher = GameWatcher()
         self._next_watch = 0
         self.last_cmd = None
@@ -768,6 +918,8 @@ class App:
                     (self.layout_key, ('layout', None))]
         if self.role == 'member':
             bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
+        else:
+            bindings += [(hk, ('command', (targets, text))) for hk, targets, text in self.commands]
         start_hotkeys(bindings)
         if self.console:
             threading.Thread(target=self._console_input, daemon=True).start()
@@ -823,6 +975,9 @@ class App:
                 self.on_message(data)
             elif kind == 'hotkey':
                 self.on_hotkey(*data)
+            elif kind == 'brief_img':
+                if self.overlay and not self.overlay.show_brief(data, self.brief_seconds):
+                    self.notice = '簡報卡圖片無法顯示'
         self.refresh_status()
 
     def on_message(self, m):
@@ -845,6 +1000,10 @@ class App:
             self.ui_report('已送出 → %s' % m.get('text', ''), '#60a5fa')
         elif t == 'ack':
             self.ui_report('%s 收到' % (m.get('slot') or '?'), '#4ade80')
+        elif t == 'brief':
+            self.brief_seconds = float(m.get('seconds') or 8)
+            self.link.fetch_brief(m.get('id'))
+            self.log('【簡報卡】' + m.get('name', ''))
         elif t == 'claimed':
             self.notice = '已認領位置 %s' % m.get('slot')
         elif t == 'error':
@@ -862,6 +1021,11 @@ class App:
                     self.overlay.root.destroy()
             finally:
                 os._exit(0)
+        if action == 'command':
+            targets, text = arg
+            ok = self.link.send({'type': 'cmd', 'id': '%x' % int(time.time() * 1000), 'text': text, 'to': targets})
+            self.notice = ('已送出：%s → %s' % (text, target_label(targets))) if ok else '尚未連線，指令未送出'
+            return
         if action == 'layout':
             if self.overlay:
                 self.overlay.toggle_layout()
@@ -888,6 +1052,31 @@ class App:
             self.overlay.add_report(text, color)
         self.log('【回報】' + text)
 
+    def refresh_hp(self):
+        if not self.overlay:
+            return
+        if not self.show_hp:
+            return
+        allies = self.bridge.team()
+        if not allies:
+            self.overlay.set_hp('')
+            return
+        lines = []
+        for a in allies:
+            name = a.get('name') or '?'
+            ship = a.get('ship') or ''
+            if a.get('alive') is False:
+                lines.append('  ✖ 擊沉   %s' % name)
+                continue
+            hp, mx = a.get('hp'), a.get('maxHp')
+            if hp is None or not mx:
+                lines.append('   ?      %s' % name)
+                continue
+            pct = int(round(100.0 * hp / mx))
+            mark = '⚠' if pct < 30 else '  '
+            lines.append('%s %3d%%  %s%s' % (mark, pct, name, ('（%s）' % ship) if ship else ''))
+        self.overlay.set_hp('\n'.join(lines))
+
     def refresh_status(self):
         probe = self.bridge.probe() or {}
         grid = self.bridge.position()
@@ -904,6 +1093,7 @@ class App:
         text = '　'.join(parts)
         if self.overlay:
             self.overlay.set_status(text)
+        self.refresh_hp()
 
     def log(self, text):
         if self.console:
@@ -916,7 +1106,7 @@ def main():
     ap.add_argument('--no-dialog', action='store_true', help='略過啟動對話框，直接用 config.ini')
     args = ap.parse_args()
     cfg = load_config()
-    for sec in ('connection', 'game', 'keys', 'reports', 'overlay'):
+    for sec in ('connection', 'game', 'keys', 'reports', 'commands', 'overlay'):
         if not cfg.has_section(sec):
             cfg.add_section(sec)
     if not args.no_dialog and not args.console:

@@ -51,6 +51,10 @@
   .hint { color: var(--muted); font-size: 12px; }
   .hidden { display: none !important; }
   textarea { width: 100%; min-height: 140px; }
+  .btnlike { background: #243040; border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; cursor: pointer; white-space: nowrap; }
+  .brief { display: flex; gap: 10px; align-items: center; }
+  .brief img { width: 96px; height: 64px; object-fit: cover; border-radius: 6px; background: #000; }
+  .brief .nm { flex: 1; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -92,6 +96,15 @@
         </div>
       </section>
       <section style="margin-top:12px">
+        <h2>3. 地圖簡報卡（推送後全隊畫面顯示 <input id="briefSec" type="number" value="8" min="2" max="60" style="width:60px;padding:4px;flex:none"> 秒）</h2>
+        <div class="list" id="briefs" style="max-height:40vh"></div>
+        <div class="row" style="margin-top:8px">
+          <input id="briefName" placeholder="名稱，例如「北極光 A 方案」" maxlength="30">
+          <label class="btnlike"><input id="briefFile" type="file" accept="image/*" class="hidden">上傳圖片</label>
+        </div>
+        <p class="hint">圖片會自動縮小。建議用小地圖截圖畫上箭頭。</p>
+      </section>
+      <section style="margin-top:12px">
         <h2>已送出指令</h2>
         <div class="list" id="sent" style="max-height:30vh"></div>
       </section>
@@ -104,7 +117,7 @@
 
   <section id="editor" class="hidden" style="margin:0 12px 12px">
     <h2>編輯位置與指令</h2>
-    <label class="hint">位置清單（以逗號分隔，最多 12 個；位置名稱開頭用 DD/CA/BB/CV/SS 可自動分組）</label>
+    <label class="hint">位置清單（以逗號分隔，最多 12 個；位置名稱開頭用 DD/CA/BB/CV/SS 或「驅逐／巡洋／戰艦／航艦／潛艇」可自動分組）</label>
     <input id="slotEdit" style="width:100%;margin:6px 0 12px">
     <label class="hint">指令清單（一行一個）</label>
     <textarea id="cmdEdit"></textarea>
@@ -118,6 +131,10 @@
 const DEFAULT_CMDS = ['推進', '撤退', '守住目前位置', '去搶 A 點', '去搶 B 點', '去搶 C 點',
   '集火最近的 BB', '集火最近的 DD', '開煙', '散開，避免被集火', '跟緊 BB1', '回防'];
 const GROUPS = ['DD', 'CA', 'BB', 'CV', 'SS'];
+const GROUP_PREFIXES = { DD: ['DD', '驅逐', '驅'], CA: ['CA', 'CL', '巡洋', '巡'], BB: ['BB', '戰艦', '戰'],
+  CV: ['CV', '航艦', '航母', '航'], SS: ['SS', '潛艇', '潛'] };
+const GROUP_NAMES = { DD: '驅逐', CA: '巡洋', BB: '戰艦', CV: '航艦', SS: '潛艇' };
+let ROOM = '', KEY = '';
 const $ = (id) => document.getElementById(id);
 
 let ws = null, slots = [], members = [], selected = new Set(), sound = true, sentMap = {};
@@ -133,14 +150,15 @@ $('go').onclick = () => {
   $('login').classList.add('hidden');
   $('app').classList.remove('hidden');
   $('roomLabel').textContent = '房號 ' + room;
-  connect(room, $('key').value, $('name').value.trim() || '會長');
+  ROOM = room; KEY = $('key').value;
+  connect(room, KEY, $('name').value.trim() || '會長');
 };
 
 function connect(room, key, name) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const q = new URLSearchParams({ role: 'commander', key, name });
   ws = new WebSocket(`${proto}://${location.host}/ws/${room}?${q}`);
-  ws.onopen = () => $('dot').classList.add('on');
+  ws.onopen = () => { $('dot').classList.add('on'); ws.send(JSON.stringify({ type: 'brief_list' })); };
   ws.onclose = () => {
     $('dot').classList.remove('on');
     setTimeout(() => connect(room, key, name), 2000);
@@ -153,6 +171,8 @@ function handle(m) {
     if (m.slots) slots = m.slots;
     if (m.members) members = m.members;
     renderTargets();
+  } else if (m.type === 'briefs') {
+    renderBriefs(m.list || []);
   } else if (m.type === 'report') {
     addReport(m);
   } else if (m.type === 'cmd_sent') {
@@ -180,8 +200,8 @@ function renderTargets() {
     box.appendChild(b);
   }
   const g = $('groups'); g.innerHTML = '';
-  const present = GROUPS.filter((x) => slots.some((s) => s.startsWith(x)));
-  for (const x of present) g.appendChild(targetBtn('GROUP:' + x, '全體 ' + x));
+  const present = GROUPS.filter((x) => slots.some((s) => GROUP_PREFIXES[x].some((p) => s.startsWith(p))));
+  for (const x of present) g.appendChild(targetBtn('GROUP:' + x, `全體 ${x}（${GROUP_NAMES[x]}）`));
   g.appendChild(targetBtn('ALL', '全隊'));
 }
 
@@ -285,6 +305,42 @@ function time(ts) {
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+// ---- 地圖簡報卡 ----
+function briefUrl(id) {
+  const q = new URLSearchParams({ key: KEY, role: 'commander' });
+  return `/brief/${ROOM}${id ? '/' + id : ''}?${q}`;
+}
+function renderBriefs(list) {
+  const box = $('briefs'); box.innerHTML = '';
+  if (!list.length) { box.innerHTML = '<p class="hint">還沒有簡報卡。</p>'; return; }
+  for (const c of list) {
+    const d = document.createElement('div'); d.className = 'item brief';
+    d.innerHTML = `<img src="${briefUrl(c.id)}" alt=""><span class="nm">${escapeHtml(c.name)}</span>`;
+    const push = document.createElement('button'); push.textContent = '推送';
+    push.onclick = () => {
+      ws.send(JSON.stringify({ type: 'brief_show', id: c.id, seconds: Number($('briefSec').value) || 8 }));
+      if (navigator.vibrate) navigator.vibrate(30);
+    };
+    const del = document.createElement('button'); del.textContent = '刪除'; del.className = 'small';
+    del.onclick = async () => { if (confirm('刪除「' + c.name + '」？')) await fetch(briefUrl(c.id), { method: 'DELETE' }); };
+    d.appendChild(push); d.appendChild(del); box.appendChild(d);
+  }
+}
+$('briefFile').onchange = async (e) => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  const img = await createImageBitmap(f);
+  const scale = Math.min(1, 1280 / img.width, 1280 / img.height);
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
+  const name = $('briefName').value.trim() || f.name.replace(/\.[^.]+$/, '');
+  const q = new URLSearchParams({ key: KEY, role: 'commander', name });
+  const res = await fetch(`/brief/${ROOM}?${q}`, { method: 'POST', headers: { 'content-type': 'image/jpeg' }, body: blob });
+  if (!res.ok) alert('上傳失敗：' + await res.text());
+  $('briefName').value = '';
+};
 renderCmds();
 </script>
 </body>

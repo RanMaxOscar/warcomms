@@ -7,6 +7,9 @@
 #   2. P0 驗證：測試沙盒內能否寫檔、讀自己寫的檔、讀夥伴程式寫的外部檔，
 #      並把 ui / events 模組的可用函式列進 probe_result.txt，供之後做遊戲內顯示。
 #
+#   3. 每 0.5 秒把「友軍」的血量寫進 team.json，給夥伴程式顯示血量面板。
+#      只讀友軍資訊（遊戲隊伍面板本來就顯示），不讀任何敵方資訊。
+#
 # 本模組不畫任何介面、不攔截按鍵、不改遊戲檔。
 # 遊戲內 Python 為 2.7，請勿使用 Python 3 語法。
 #
@@ -14,7 +17,7 @@
 
 API_VERSION = 'API_v1.0'
 MOD_NAME = 'WarComms'
-MOD_VERSION = '0.1.0'
+MOD_VERSION = '0.2.0'
 
 POSITION_INTERVAL = 0.5   # 寫入自身格位的間隔（秒）
 GRID_SIZE = 10            # 小地圖 10 x 10 格
@@ -184,6 +187,8 @@ class WarComms(object):
         self._probeDone = False
         self._dir = _mod_dir()
         self._posPath = self._dir + '/position.json'
+        self._teamPath = self._dir + '/team.json'
+        self._selfTeam = None
         self._lastRaw = None
         events.onBattleShown(self._on_shown)
         events.onBattleQuit(self._on_quit)
@@ -215,7 +220,9 @@ class WarComms(object):
         self._inBattle = False
         self._stop()
         self._selfId = None
+        self._selfTeam = None
         self._write_position(None)
+        _write(self._teamPath, _json({'inBattle': False, 'ts': _now(), 'allies': []}))
 
     def _stop(self):
         if self._handle is not None:
@@ -227,6 +234,7 @@ class WarComms(object):
         if not self._inBattle:
             return
         _try(lambda: self._write_position(self._self_map_xy()))
+        _try(lambda: self._write_team())
         self._handle = _try(lambda: callbacks.callback(POSITION_INTERVAL, self._tick))
 
     # ---------- 自身位置 ----------
@@ -262,6 +270,47 @@ class WarComms(object):
                 return None
             return (x, y)
         return None
+
+    # ---------- 友軍血量 ----------
+    def _self_team(self):
+        if self._selfTeam is None:
+            self._selfTeam = _try(lambda: battle.getSelfPlayerInfo().teamId)
+        return self._selfTeam
+
+    def _write_team(self):
+        if CC is None:
+            return
+        avKey, hpKey = _get(CC, 'avatar'), _get(CC, 'health')
+        team = self._self_team()
+        if avKey is None or team is None:
+            return
+        allies = []
+        for entity in _try(lambda: dataHub.getEntityCollections('avatar'), []) or []:
+            a = _try(lambda e=entity: e[avKey])
+            if a is None or _get(a, 'teamId') != team:
+                continue
+            pid = _get(a, 'playerId')
+            if pid is None:
+                pid = _get(a, 'id')
+            rec = {'id': pid, 'name': _get(a, 'name'),
+                   'shipType': _s(_get(a, 'shipType') or ''),
+                   'ship': _try(lambda aa=a: aa.ship.ref.ship.fullName),
+                   'self': pid == self._selfId}
+            h = _try(lambda e=entity: e[hpKey]) if hpKey is not None else None
+            if h is not None:
+                alive = _get(h, 'isAlive')
+                cur = _try(lambda: float(_get(h, 'value')))
+                mx = _try(lambda: float(_get(h, 'max')))
+                if alive is False or alive == 0:
+                    rec['alive'] = False
+                    rec['hp'] = 0.0
+                else:
+                    rec['alive'] = True
+                    # 介面在尚未更新時 value 為 0，視為滿血
+                    rec['hp'] = mx if (cur is None or cur <= 0) else cur
+                rec['maxHp'] = mx
+            allies.append(rec)
+        _write(self._teamPath, _json({'inBattle': self._inBattle, 'ts': _now(), 'allies': allies}))
 
     def _write_position(self, xy):
         data = {'mod': MOD_NAME, 'version': MOD_VERSION, 'ts': _now(),
