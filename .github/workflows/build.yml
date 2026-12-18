@@ -1,0 +1,30 @@
+name: 打包 Windows 版
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安裝套件
+        run: pip install pyinstaller websocket-client
+      - name: 打包夥伴程式
+        run: pyinstaller --onefile --windowed --name WarComms companion/warcomms.py
+      - name: 組合發佈包
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release/WarComms | Out-Null
+          Copy-Item dist/WarComms.exe release/WarComms/
+          Copy-Item -Recurse mod release/WarComms/mod
+          Copy-Item README.md release/WarComms/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WarComms-windows
+          path: release/WarComms

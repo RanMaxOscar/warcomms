@@ -1,0 +1,18 @@
+name = "warcomms"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# 網頁面板以文字匯入
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = false
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+# 免費方案只能用 SQLite 版的 Durable Object
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]

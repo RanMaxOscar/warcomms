@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+__pycache__/
+build/
+dist/
+*.spec
+companion/config.ini
