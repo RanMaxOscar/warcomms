@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -64,6 +64,8 @@ game_dir = C:\Games\World_of_Warships
 [keys]
 ; 回覆「收到」最新一則指令
 ack = ctrl+numpad0
+; 關閉 WarComms
+quit = ctrl+alt+end
 
 [reports]
 ; 格式：快捷鍵 = 回報內容 | 類型
@@ -80,6 +82,11 @@ ctrl+numpad7 = 我已就位 | status
 ctrl+numpad8 = 敵方開煙 | enemy
 
 [overlay]
+; 只在遊戲視窗位於前景時顯示疊加層（yes / no）
+only_when_game_focused = yes
+; 遊戲關閉時自動結束 WarComms（yes / no）
+exit_with_game = yes
+status_font_size = 12
 ; 指令顯示秒數、回報保留秒數
 command_seconds = 10
 report_seconds = 40
@@ -319,6 +326,76 @@ def start_hotkeys(bindings):
     threading.Thread(target=worker, daemon=True).start()
 
 
+# ---------------------------------------------------------------- 遊戲視窗偵測（Windows）
+
+GAME_EXE_KEYWORD = 'worldofwarships'
+
+
+class GameWatcher:
+    """偵測遊戲是否在前景、是否還在執行。只看視窗與程序名稱，不碰遊戲內容。"""
+
+    def __init__(self):
+        self.pid = None
+        self.seen = False
+        self._handle = None
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            self.ct, self.wt = ctypes, wintypes
+            self.u32 = ctypes.windll.user32
+            self.k32 = ctypes.windll.kernel32
+            self.u32.GetForegroundWindow.restype = wintypes.HWND
+            self.k32.OpenProcess.restype = wintypes.HANDLE
+            self.k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            self.k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            self.k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            self.k32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+            self.u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+
+    def _exe_of_window(self, hwnd):
+        ct, wt = self.ct, self.wt
+        pid = wt.DWORD()
+        self.u32.GetWindowThreadProcessId(hwnd, ct.byref(pid))
+        h = self.k32.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+        if not h:
+            return pid.value, ''
+        try:
+            buf = ct.create_unicode_buffer(520)
+            size = wt.DWORD(520)
+            if self.k32.QueryFullProcessImageNameW(h, 0, buf, ct.byref(size)):
+                return pid.value, buf.value
+        finally:
+            self.k32.CloseHandle(h)
+        return pid.value, ''
+
+    def game_in_foreground(self):
+        if not IS_WIN:
+            return True
+        hwnd = self.u32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        pid, exe = self._exe_of_window(hwnd)
+        if GAME_EXE_KEYWORD in os.path.basename(exe).lower():
+            if pid != self.pid:
+                self._track(pid)
+            self.seen = True
+            return True
+        return False
+
+    def _track(self, pid):
+        if self._handle:
+            self.k32.CloseHandle(self._handle)
+        self.pid = pid
+        self._handle = self.k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+
+    def game_exited(self):
+        """曾經看到遊戲、而遊戲程序已結束時回傳 True。"""
+        if not IS_WIN or not self.seen or not self._handle:
+            return False
+        return self.k32.WaitForSingleObject(self._handle, 0) == 0  # WAIT_OBJECT_0
+
+
 # ---------------------------------------------------------------- 疊加層
 
 class Overlay:
@@ -360,7 +437,7 @@ class Overlay:
         self.report_rows = []
 
         # 狀態列（左上角小字）
-        self.status = tk.Label(self.root, text='', fg='#8b98a5', bg=bg, font=(font, 10),
+        self.status = tk.Label(self.root, text='', fg='#c9d1d9', bg=bg, font=(font, int(ov.get('status_font_size', '12'))),
                                justify='left', anchor='w')
         self.status.place(x=8, y=4)
         self.cmd_until = 0
@@ -376,13 +453,28 @@ class Overlay:
         ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
                                             style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)
 
+    BOX = '#101418'
+
+    def _set(self, label, text):
+        label.config(text=text, bg=self.BOX if text else self.TRANSPARENT,
+                     padx=8 if text else 0, pady=2 if text else 0)
+
     def show_command(self, text, sub):
-        self.cmd_label.config(text=text)
-        self.cmd_sub.config(text=sub)
+        self._set(self.cmd_label, text)
+        self._set(self.cmd_sub, sub)
         self.cmd_until = time.time() + self.cmd_seconds
 
+    def set_visible(self, visible):
+        if visible != getattr(self, '_visible', True):
+            self._visible = visible
+            if visible:
+                self.root.deiconify()
+                self.root.attributes('-topmost', True)
+            else:
+                self.root.withdraw()
+
     def add_report(self, text, color):
-        lbl = self.tk.Label(self.report_frame, text=text, fg=color, bg=self.TRANSPARENT,
+        lbl = self.tk.Label(self.report_frame, text=text, fg=color, bg=self.BOX, padx=6,
                             font=('Microsoft JhengHei', 14, 'bold'), anchor='w', justify='left')
         lbl.pack(anchor='w')
         self.report_rows.append((time.time(), lbl))
@@ -390,13 +482,13 @@ class Overlay:
             self.report_rows.pop(0)[1].destroy()
 
     def set_status(self, text):
-        self.status.config(text=text)
+        self._set(self.status, text)
 
     def tick(self):
         now = time.time()
         if self.cmd_until and now > self.cmd_until:
-            self.cmd_label.config(text='')
-            self.cmd_sub.config(text='')
+            self._set(self.cmd_label, '')
+            self._set(self.cmd_sub, '')
             self.cmd_until = 0
         keep = []
         for t, lbl in self.report_rows:
@@ -479,7 +571,14 @@ class App:
             for hk, val in cfg['reports'].items():
                 text, _, kind = val.partition('|')
                 self.reports.append((hk, text.strip(), (kind.strip() or 'info')))
-        self.ack_key = cfg['keys'].get('ack', 'ctrl+numpad0') if cfg.has_section('keys') else 'ctrl+numpad0'
+        keys = cfg['keys'] if cfg.has_section('keys') else {}
+        self.ack_key = keys.get('ack', 'ctrl+numpad0')
+        self.quit_key = keys.get('quit', 'ctrl+alt+end')
+        ov = cfg['overlay'] if cfg.has_section('overlay') else {}
+        self.only_with_game = ov.get('only_when_game_focused', 'yes').lower() in ('1', 'yes', 'true', 'on')
+        self.exit_with_game = ov.get('exit_with_game', 'yes').lower() in ('1', 'yes', 'true', 'on')
+        self.watcher = GameWatcher()
+        self._next_watch = 0
         self.last_cmd = None
         self.connected = False
         self.notice = ''
@@ -490,7 +589,7 @@ class App:
     def run(self):
         self.bridge.write_inbox_test()
         self.link.start()
-        bindings = [(self.ack_key, ('ack', None))]
+        bindings = [(self.ack_key, ('ack', None)), (self.quit_key, ('quit', None))]
         if self.role == 'member':
             bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
         start_hotkeys(bindings)
@@ -507,6 +606,15 @@ class App:
     def _loop_tk(self):
         self.pump()
         self.overlay.tick()
+        now = time.time()
+        if now >= self._next_watch:
+            self._next_watch = now + 0.5
+            fg = self.watcher.game_in_foreground()
+            if self.only_with_game:
+                self.overlay.set_visible(fg)
+            if self.exit_with_game and self.watcher.game_exited():
+                self.overlay.root.destroy()
+                os._exit(0)
         self.overlay.root.after(100, self._loop_tk)
 
     def _console_input(self):
@@ -564,6 +672,10 @@ class App:
             self.log(self.notice)
 
     def on_hotkey(self, action, arg):
+        if action == 'quit':
+            if self.overlay:
+                self.overlay.root.destroy()
+            os._exit(0)
         if action == 'ack':
             if self.role == 'member' and self.last_cmd:
                 self.link.send({'type': 'ack', 'cmdId': self.last_cmd.get('id')})
