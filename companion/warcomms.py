@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.2.1'
+VERSION = '0.2.2'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -840,6 +840,7 @@ def setup_dialog(cfg):
     fields = {}
     rows = [('server', '伺服器網址'), ('room', '房號'), ('key', '房間密碼'),
             ('name', '暱稱'), ('slot', '位置（例如 BB1；會長留空）'),
+            ('ship', '船名（選填；遊戲讀不到時顯示這個）'),
             ('game_dir', '遊戲資料夾（含 bin 的那層）')]
     for i, (k, label) in enumerate(rows):
         ttk.Label(root, text=label).grid(row=i, column=0, sticky='w', padx=8, pady=4)
@@ -878,6 +879,7 @@ class App:
         self.role = c.get('role', 'member')
         self.slot = c.get('slot', '').upper() or None
         self.name = c.get('name', '') or ('會長' if self.role == 'commander' else '隊員')
+        self.manual_ship = c.get('ship', '').strip()
         mod_dir, install_msg = install_mod(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
         self.bridge = GameBridge(mod_dir)
         self.link = Link(c.get('server', ''), c.get('room', ''), c.get('key', ''),
@@ -1066,9 +1068,12 @@ class App:
             return
         self._next_ship = now + 1.0
         me = next((a for a in (self.bridge.team() or []) if a.get('self')), None)
-        if not me or not me.get('ship'):
+        if me and me.get('ship'):
+            cur = (me.get('ship'), me.get('shipType'))
+        elif self.manual_ship:
+            cur = (self.manual_ship, None)   # 遊戲內模組讀不到時，用使用者自己填的船名
+        else:
             return
-        cur = (me.get('ship'), me.get('shipType'))
         if cur != getattr(self, '_sent_ship', None):
             if self.link.send({'type': 'ship', 'ship': cur[0], 'shipType': cur[1]}):
                 self._sent_ship = cur
@@ -1108,8 +1113,10 @@ class App:
                  '格位：' + (grid or '—')]
         if not self.mod_dir:
             parts.append('找不到遊戲內模組資料夾（請檢查 game_dir）')
-        elif probe:
-            parts.append('讀檔測試：' + ('成功' if probe.get('readExternal') else '失敗'))
+        elif not probe:
+            parts.append('遊戲內模組：未載入')
+        else:
+            parts.append('遊戲內模組：已載入')
         if self.notice:
             parts.append(self.notice)
         text = '　'.join(parts)
