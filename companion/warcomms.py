@@ -6,8 +6,8 @@ WarComms 夥伴程式
 在每位成員的電腦上執行，負責：
   - 連上雲端房間（Cloudflare Worker），收發狀態回報
   - 讀取遊戲內模組寫出的 position.json，回報時自動附上自己的格位
-  - 隊員：用全域快捷鍵，或直接點遊戲畫面上的按鈕送出回報（不攔截遊戲、不讀遊戲記憶體）
-  - 會長：回報清單直接顯示在遊戲畫面上
+  - 用全域快捷鍵，或直接點遊戲畫面上的按鈕送出回報（不攔截遊戲、不讀遊戲記憶體）
+  - 把同房間所有人的回報直接顯示在遊戲畫面上（不分指揮或隊員）
   - P0 驗證：寫出 inbox_test.txt，讓遊戲內模組測試能否讀外部檔
 
 需求：Windows 10/11、Python 3.9 以上、pip install websocket-client
@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.4.0'
+VERSION = '0.4.1'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -52,9 +52,7 @@ server = https://warcomms.scc-cw.workers.dev
 room = CLAN01
 key =
 name =
-; member = 隊員；commander = 會長（疊加層顯示回報清單）
-role = member
-; 你這場負責的位置，例如 DD1、BB2（會長可留空）
+; 你這場負責的位置，例如 DD1、BB2
 slot =
 
 [game]
@@ -88,10 +86,10 @@ only_when_game_focused = yes
 ; 遊戲關閉時自動結束 WarComms（yes / no）
 exit_with_game = yes
 status_font_size = 12
-; 回報在會長畫面上保留的秒數與字級
+; 回報在畫面上保留的秒數與字級
 report_seconds = 40
 report_font_size = 16
-; 隊員的回報按鈕：是否顯示（yes / no）、字級、不透明度（0.3~1）
+; 回報按鈕：是否顯示（yes / no）、字級、不透明度（0.3~1）
 show_buttons = yes
 buttons_font_size = 12
 buttons_opacity = 0.8
@@ -103,8 +101,8 @@ reports_pos = 0.78,0.30
 buttons_pos = 0.004,0.38
 status_pos = 0.004,0.004
 hp_pos = 0.004,0.30
-; 友軍血量面板：commander（只有會長顯示）、all（所有人）、off（關閉）
-show_hp_panel = commander
+; 友軍血量面板（需要遊戲內模組）：all（顯示）、off（關閉）
+show_hp_panel = off
 hp_font_size = 13
 '''
 
@@ -134,10 +132,12 @@ def load_config():
         with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
             f.write(DEFAULT_CONFIG)
     cfg.read(CONFIG_PATH, encoding='utf-8')
-    # 指揮指令功能已移除，清掉舊版設定檔留下的項目
+    # 指令功能與身分區分已移除，清掉舊版設定檔留下的項目
     cfg.remove_section('commands')
     if cfg.has_section('keys'):
         cfg.remove_option('keys', 'ack')
+    if cfg.has_section('connection'):
+        cfg.remove_option('connection', 'role')
     # 舊版設定檔缺少的區段，用內建預設補上
     defaults = configparser.ConfigParser(interpolation=None)
     defaults.optionxform = str
@@ -278,18 +278,18 @@ class GameBridge:
 # ---------------------------------------------------------------- 雲端連線
 
 class Link:
-    def __init__(self, server, room, key, name, role, slot):
+    def __init__(self, server, room, key, name, slot):
         base = server.rstrip('/')
         if base.startswith('https://'):
             base = 'wss://' + base[8:]
         elif base.startswith('http://'):
             base = 'ws://' + base[7:]
         from urllib.parse import urlencode
-        q = urlencode({'role': role, 'key': key, 'name': name, 'slot': slot or ''})
+        q = urlencode({'key': key, 'name': name, 'slot': slot or ''})
         self.url = '%s/ws/%s?%s' % (base, room.upper(), q)
         self.http_base = server.rstrip('/')
         self.room, self.key = room.upper(), key
-        self.role, self.slot, self.name = role, slot, name
+        self.slot, self.name = slot, name
         self.ws = None
         self.connected = False
         self._stop = False
@@ -313,7 +313,7 @@ class Link:
     def _on_open(self, ws):
         self.connected = True
         events.put(('conn', True))
-        if self.role == 'member' and self.slot:
+        if self.slot:
             self.send({'type': 'claim', 'slot': self.slot, 'name': self.name})
 
     def _on_close(self, ws, code, msg):
@@ -518,7 +518,7 @@ def change_exstyle(win, add=0, remove=0):
 
 
 class ReportPanel:
-    """遊戲畫面上的回報按鈕（隊員）。
+    """遊戲畫面上的回報按鈕。
 
     獨立的小視窗：疊加層本身會讓滑鼠穿透，只有這塊能點。
     設定為不取得焦點，所以點按鈕時遊戲仍在前景。戰鬥中按住 Ctrl 叫出游標即可點選。"""
@@ -678,11 +678,10 @@ class Overlay:
     TRANSPARENT = '#010203'
     BOX = '#101418'
 
-    def __init__(self, cfg, role):
+    def __init__(self, cfg):
         import tkinter as tk
         self.tk = tk
         self.cfg = cfg
-        self.role = role
         ov = cfg['overlay']
         self.report_seconds = float(ov.get('report_seconds', '40'))
         self.color = ov.get('color', '#ffd54a')        # 所有文字統一顏色
@@ -704,9 +703,9 @@ class Overlay:
         self.show_hp = False
         self._visible = True
 
-        # 隊員的回報按鈕（由 add_buttons 建立）
+        # 回報按鈕（由 add_buttons 建立）
         self.panel = None
-        # 回報清單（會長）
+        # 回報清單
         self.report_frame = tk.Frame(self.root, bg=bg)
         self.report_rows = []
         self.report_hint = None
@@ -787,12 +786,11 @@ class Overlay:
         self.layout_mode = not self.layout_mode
         if self.layout_mode:
             self.set_visible(True, force=True)
-            if self.role == 'commander':  # 隊員不會看到這兩塊，不用調整
-                self.report_hint = self.tk.Label(self.report_frame, text='（回報清單位置）', fg=self.color,
-                                                 bg=self.BOX, font=(self.font, 14, 'bold'), padx=6)
-                self.report_hint.pack(anchor='w')
-                self.report_frame.config(bg=self.BOX)
-                self._bind_drag(self.report_frame, 'reports_pos')
+            self.report_hint = self.tk.Label(self.report_frame, text='（回報清單位置）', fg=self.color,
+                                             bg=self.BOX, font=(self.font, 14, 'bold'), padx=6)
+            self.report_hint.pack(anchor='w')
+            self.report_frame.config(bg=self.BOX)
+            self._bind_drag(self.report_frame, 'reports_pos')
             self._saved_hp = self.hp_label.cget('text')
             if self.show_hp:
                 self.hp_label.config(text=self._saved_hp or '（血量面板位置）\n85%  隊友A\n40%  隊友B', bg=self.BOX)
@@ -875,7 +873,7 @@ class Overlay:
             if age > self.report_seconds:
                 row.destroy()
                 continue
-            if age > self.report_seconds * 0.7:  # 快消失前先變暗，會長一眼分得出新舊
+            if age > self.report_seconds * 0.7:  # 快消失前先變暗，一眼分得出新舊
                 for lbl in labels:
                     lbl.config(fg='#8f7a35')
             keep.append((t, row, labels))
@@ -928,7 +926,7 @@ def setup_dialog(cfg):
     root.attributes('-topmost', True)
     fields = {}
     rows = [('server', '伺服器網址'), ('room', '房號'), ('key', '房間密碼'),
-            ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（DD1～7、CA1～7、BB1～7；會長留空）'),
+            ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（DD1～7、CA1～7、BB1～7）'),
             ('game_dir', '遊戲資料夾（含 bin 的那層）')]
     for i, (k, label) in enumerate(rows):
         ttk.Label(root, text=label).grid(row=i, column=0, sticky='w', padx=8, pady=4)
@@ -936,23 +934,16 @@ def setup_dialog(cfg):
         e.insert(0, c.get(k, ''))
         e.grid(row=i, column=1, padx=8, pady=4)
         fields[k] = e
-    role = tk.StringVar(value=c.get('role', 'member'))
-    rf = ttk.Frame(root)
-    rf.grid(row=len(rows), column=1, sticky='w', padx=8)
-    ttk.Radiobutton(rf, text='隊員', variable=role, value='member').pack(side='left')
-    ttk.Radiobutton(rf, text='會長（顯示回報）', variable=role, value='commander').pack(side='left')
-    ttk.Label(root, text='身分').grid(row=len(rows), column=0, sticky='w', padx=8)
     result = {}
 
     def ok():
         for k, e in fields.items():
             c[k] = e.get().strip()
         c['slot'] = c['slot'].upper()
-        c['role'] = role.get()
         cfg['game']['game_dir'] = c.pop('game_dir', '')
         result['ok'] = True
         root.destroy()
-    ttk.Button(root, text='開始', command=ok).grid(row=len(rows) + 1, column=1, sticky='e', padx=8, pady=8)
+    ttk.Button(root, text='開始', command=ok).grid(row=len(rows), column=1, sticky='e', padx=8, pady=8)
     root.bind('<Return>', lambda e: ok())
     root.mainloop()
     return bool(result.get('ok'))
@@ -964,14 +955,13 @@ class App:
     def __init__(self, cfg, console=False):
         self.cfg = cfg
         c = cfg['connection']
-        self.role = c.get('role', 'member')
         self.slot = c.get('slot', '').upper() or None
-        self.name = c.get('name', '') or ('會長' if self.role == 'commander' else '隊員')
+        self.name = c.get('name', '') or '隊員'
         self.game_dir = cfg['game'].get('game_dir', '') if cfg.has_section('game') else ''
         mod_dir, install_msg = install_mod(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
         self.bridge = GameBridge(mod_dir)
         self.link = Link(c.get('server', ''), c.get('room', ''), c.get('key', ''),
-                         self.name, self.role, self.slot)
+                         self.name, self.slot)
         self.reports = []  # (hotkey, text, kind)
         if cfg.has_section('reports'):
             for hk, val in cfg['reports'].items():
@@ -983,8 +973,7 @@ class App:
         ov = cfg['overlay'] if cfg.has_section('overlay') else {}
         self.only_with_game = ov.get('only_when_game_focused', 'yes').lower() in ('1', 'yes', 'true', 'on')
         self.exit_with_game = ov.get('exit_with_game', 'yes').lower() in ('1', 'yes', 'true', 'on')
-        hp_mode = ov.get('show_hp_panel', 'commander').lower()
-        self.show_hp = hp_mode in ('all', 'yes', 'on') or (hp_mode == 'commander' and self.role == 'commander')
+        self.show_hp = ov.get('show_hp_panel', 'off').lower() in ('all', 'yes', 'on')
         self.watcher = GameWatcher()
         self._next_watch = 0
         self.show_buttons = ov.get('show_buttons', 'yes').lower() in ('1', 'yes', 'true', 'on')
@@ -999,8 +988,7 @@ class App:
         self.bridge.write_inbox_test()
         self.link.start()
         bindings = [(self.quit_key, ('quit', None)), (self.layout_key, ('layout', None))]
-        if self.role == 'member':
-            bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
+        bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
         start_hotkeys(bindings)
         if self.console:
             threading.Thread(target=self._console_input, daemon=True).start()
@@ -1008,9 +996,9 @@ class App:
                 self.pump()
                 time.sleep(0.1)
         else:
-            self.overlay = Overlay(self.cfg, self.role)
+            self.overlay = Overlay(self.cfg)
             self.overlay.show_hp = self.show_hp
-            if self.role == 'member' and self.show_buttons and self.reports:
+            if self.show_buttons and self.reports:
                 self.overlay.add_buttons(self.reports, lambda text, kind: self.on_hotkey('report', (text, kind)))
             self.tray = start_tray(lambda: events.put(('hotkey', ('layout', None))),
                                    lambda: events.put(('hotkey', ('quit', None))))
@@ -1062,10 +1050,11 @@ class App:
     def on_message(self, m):
         t = m.get('type')
         if t == 'report':
-            who = '%s（%s）' % (m.get('name') or '?', m.get('slot') or '?')
+            who = (m.get('name') or '?') + ('（%s）' % m['slot'] if m.get('slot') else '')
             meta = time.strftime('%H:%M:%S') + (('　' + m['grid']) if m.get('grid') else '')
             self.ui_report(meta, '%s　%s' % (who, m.get('text', '')), m.get('kind'))
-            beep(m.get('kind'))
+            if not m.get('mine'):  # 自己送出的已有「✓ 已送出」提示，不再出聲
+                beep(m.get('kind'))
         elif t == 'roster':
             self.members = len(m.get('members') or [])
         elif t == 'claimed':
@@ -1100,7 +1089,7 @@ class App:
 
     # ---- 顯示 ----
     def ui_report(self, meta, text, kind):
-        if self.overlay and self.role == 'commander':
+        if self.overlay:
             self.overlay.add_report(meta, text, kind)
         self.log('【回報】%s　%s' % (meta, text))
 
@@ -1133,8 +1122,9 @@ class App:
         grid = self.bridge.position()
         parts = ['WarComms v' + VERSION,
                  '● 已連線' if self.connected else '○ 未連線',
-                 '會長（%d 位隊員在線）' % self.members if self.role == 'commander'
-                 else '隊員 ' + (self.slot or '未選位置')]
+                 '%s（%s）' % (self.name, self.slot or '未選位置')]
+        if self.connected:
+            parts.append('%d 人在線' % self.members)
         if grid:
             parts.append('格位：' + grid)
         if not self.mod_dir and not self.notice:

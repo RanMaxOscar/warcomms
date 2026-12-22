@@ -2,12 +2,6 @@ name = "warcomms"
 main = "src/index.js"
 compatibility_date = "2025-06-01"
 
-# 網頁面板以文字匯入
-[[rules]]
-type = "Text"
-globs = ["**/*.html"]
-fallthrough = false
-
 [[durable_objects.bindings]]
 name = "ROOMS"
 class_name = "Room"

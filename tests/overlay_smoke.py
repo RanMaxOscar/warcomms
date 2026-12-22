@@ -3,7 +3,7 @@
 
   - 點回報按鈕會送出回報，連點只算一次，而且遊戲視窗保持在前景（Windows）
   - 按鈕以外的地方，滑鼠會穿透到後面的遊戲視窗（Windows）
-  - 會長的回報清單新的在上面，並畫得出來
+  - 所有人的回報（含自己的）都列在畫面上，新的在上面
 
 用法：python tests/overlay_smoke.py [截圖資料夾]
 Windows 用真的滑鼠點擊；Linux 需要 X 顯示，改用模擬事件（穿透與前景檢查會略過）。
@@ -63,17 +63,16 @@ def center(w):
     return w.winfo_rootx() + w.winfo_width() // 2, w.winfo_rooty() + w.winfo_height() // 2
 
 
-def make_app(role, slot, sent):
+def make_app(slot, sent):
     cfg = wc.load_config()
-    cfg['connection'].update(room='TEST01', name='滄影', role=role, slot=slot)
+    cfg['connection'].update(room='TEST01', name='滄影', slot=slot)
     cfg['game']['game_dir'] = ''
     app = wc.App(cfg)
     app.connected = True
     app.link.send = lambda obj: sent.append(obj) or True
-    app.overlay = wc.Overlay(cfg, role)
+    app.overlay = wc.Overlay(cfg)
     app.overlay.show_hp = app.show_hp
-    if role == 'member':
-        app.overlay.add_buttons(app.reports, lambda t, k: app.on_hotkey('report', (t, k)))
+    app.overlay.add_buttons(app.reports, lambda t, k: app.on_hotkey('report', (t, k)))
     return app
 
 
@@ -95,7 +94,7 @@ def main():
     try:
         time.sleep(2)
         sent = []
-        app = make_app('member', 'DD1', sent)
+        app = make_app('DD1', sent)
         spin(app, 0.8)
         panel = app.overlay.panel
         if wc.IS_WIN:
@@ -110,7 +109,7 @@ def main():
         spin(app, 0.4)
         assert [m['text'] for m in sent] == ['需要支援'], sent
         assert foreground() == before, '點按鈕後遊戲失去焦點'
-        shot('member')
+        shot('buttons')
         if wc.IS_WIN:
             from PIL import ImageGrab
             img = ImageGrab.grab().convert('RGB')
@@ -126,7 +125,7 @@ def main():
         app.on_hotkey('report', ('我已就位', 'status'))
         spin(app, 0.2)
         assert '已送出' in panel.header.cget('text')
-        shot('member_collapsed')
+        shot('buttons_collapsed')
         spin(app, 1.2)
 
         # 調整位置模式：整塊可拖、不會誤送，位置會存檔
@@ -135,7 +134,7 @@ def main():
         n = len(sent)
         click(app, *center(panel.rows['需要支援'][1]))
         spin(app, 0.2)
-        shot('member_layout')
+        shot('buttons_layout')
         assert len(sent) == n
         app.on_hotkey('layout', None)
         assert 'buttons_pos' in open(wc.CONFIG_PATH, encoding='utf-8').read()
@@ -152,7 +151,7 @@ def main():
         assert not panel.collapsed and foreground() == before
         app.overlay.root.destroy()
 
-        app = make_app('commander', '', [])
+        app = make_app('DD1', [])
         app.on_message({'type': 'roster', 'members': [{}, {}, {}]})
         for name, slot, grid, text, kind in [
                 ('小明', 'BB1', None, '我已就位', 'status'), ('滄影', 'DD1', 'D5', '前方發現 DD', 'enemy'),
@@ -161,10 +160,10 @@ def main():
         spin(app, 0.8)
         rows = app.overlay.report_rows
         assert rows[-1][1].winfo_rooty() < rows[0][1].winfo_rooty(), '新的回報應該在最上面'
-        shot('commander')
+        shot('reports')
         app.on_hotkey('layout', None)
         spin(app, 0.3)
-        shot('commander_layout')
+        shot('reports_layout')
         app.overlay.root.destroy()
         print('全部通過')
     finally:
