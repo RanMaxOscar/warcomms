@@ -7,6 +7,7 @@ WarComms 夥伴程式
   - 連上雲端房間（Cloudflare Worker），收發狀態回報
   - 讀取遊戲內模組寫出的 position.json，回報時自動附上自己的格位
   - 用全域快捷鍵，或直接點遊戲畫面上的按鈕送出回報（不攔截遊戲、不讀遊戲記憶體）
+  - 看畫面左下角自己的血量顏色，變黃血或紅血時自動回報（可關閉）
   - 把同房間所有人的回報直接顯示在遊戲畫面上（不分指揮或隊員）
   - P0 驗證：寫出 inbox_test.txt，讓遊戲內模組測試能否讀外部檔
 
@@ -29,13 +30,15 @@ except ImportError:
     print('缺少套件，請先執行：pip install websocket-client')
     sys.exit(1)
 
+import hpwatch
+
 IS_WIN = sys.platform == 'win32'
 if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe 旁邊
     HERE = os.path.dirname(os.path.abspath(sys.executable))
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.4.1'
+VERSION = '0.5.0'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -79,6 +82,15 @@ ctrl+numpad5 = 前方發現 BB／CA | enemy
 ctrl+numpad6 = 我血量低，準備撤 | help
 ctrl+numpad7 = 我已就位 | status
 ctrl+numpad8 = 敵方開煙 | enemy
+
+[auto_report]
+; 自動回報自己的血量：看畫面左下角自己船隻圖示的顏色，變黃或變紅時送出一則回報（yes / no）
+enabled = yes
+; 格式：回報內容 | 類型；留空就不回報那一種
+yellow = 我黃血了 | help
+red = 我紅血了 | danger
+; 遊戲介面縮放倍率：auto 會自動尋找，找不到時可填 1、1.25、1.5 等數字
+hp_scale = auto
 
 [overlay]
 ; 只在遊戲視窗位於前景時顯示疊加層（yes / no）
@@ -154,6 +166,10 @@ def load_config():
             if found:
                 cfg['game']['game_dir'] = found
     return cfg
+
+
+def is_on(value):
+    return value.strip().lower() in ('1', 'yes', 'true', 'on', 'all')
 
 
 def save_config(cfg):
@@ -293,6 +309,7 @@ class Link:
         self.ws = None
         self.connected = False
         self._stop = False
+        self._retry = 2   # 下次重連前等待的秒數；連不上時逐次拉長，避免浪費雲端額度
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
@@ -304,14 +321,18 @@ class Link:
                 on_open=self._on_open,
                 on_message=self._on_message,
                 on_close=self._on_close,
-                on_error=lambda ws, e: events.put(('status', '連線錯誤：%s' % e)))
+                on_error=self._on_error)
             self.ws.run_forever(ping_interval=20, ping_timeout=10)
             self.connected = False
             events.put(('conn', False))
-            time.sleep(2)
+            if self._stop:
+                break
+            time.sleep(self._retry)
+            self._retry = min(self._retry * 2, 60)
 
     def _on_open(self, ws):
         self.connected = True
+        self._retry = 2
         events.put(('conn', True))
         if self.slot:
             self.send({'type': 'claim', 'slot': self.slot, 'name': self.name})
@@ -319,8 +340,13 @@ class Link:
     def _on_close(self, ws, code, msg):
         self.connected = False
         events.put(('conn', False))
-        if code == 403 or (msg and '密碼' in str(msg)):
-            events.put(('status', '房間密碼錯誤'))
+
+    def _on_error(self, ws, error):
+        if getattr(error, 'status_code', None) == 403:
+            self._stop = True   # 再試也不會成功
+            events.put(('status', '房間密碼錯誤，請結束 WarComms 後重新輸入'))
+        else:
+            events.put(('status', '連線錯誤：%s' % error))
 
     def _on_message(self, ws, raw):
         try:
@@ -423,6 +449,7 @@ class GameWatcher:
     def __init__(self):
         self.pid = None
         self.seen = False
+        self.window = None    # 遊戲在前景時的視窗代碼
         self._handle = None
         if IS_WIN:
             import ctypes
@@ -460,13 +487,16 @@ class GameWatcher:
             return True
         hwnd = self.u32.GetForegroundWindow()
         if not hwnd:
+            self.window = None
             return False
         pid, exe = self._exe_of_window(hwnd)
         if GAME_EXE_KEYWORD in os.path.basename(exe).lower():
             if pid != self.pid:
                 self._track(pid)
             self.seen = True
+            self.window = hwnd
             return True
+        self.window = None
         return False
 
     def _track(self, pid):
@@ -934,16 +964,20 @@ def setup_dialog(cfg):
         e.insert(0, c.get(k, ''))
         e.grid(row=i, column=1, padx=8, pady=4)
         fields[k] = e
+    auto = tk.BooleanVar(value=is_on(cfg['auto_report'].get('enabled', 'yes')))
+    ttk.Checkbutton(root, text='變黃血或紅血時自動回報', variable=auto).grid(
+        row=len(rows), column=1, sticky='w', padx=8, pady=4)
     result = {}
 
     def ok():
+        cfg['auto_report']['enabled'] = 'yes' if auto.get() else 'no'
         for k, e in fields.items():
             c[k] = e.get().strip()
         c['slot'] = c['slot'].upper()
         cfg['game']['game_dir'] = c.pop('game_dir', '')
         result['ok'] = True
         root.destroy()
-    ttk.Button(root, text='開始', command=ok).grid(row=len(rows), column=1, sticky='e', padx=8, pady=8)
+    ttk.Button(root, text='開始', command=ok).grid(row=len(rows) + 1, column=1, sticky='e', padx=8, pady=8)
     root.bind('<Return>', lambda e: ok())
     root.mainloop()
     return bool(result.get('ok'))
@@ -967,16 +1001,23 @@ class App:
             for hk, val in cfg['reports'].items():
                 text, _, kind = val.partition('|')
                 self.reports.append((hk, text.strip(), (kind.strip() or 'info')))
+        self.auto_texts = {}  # 血量顏色 → (內容, 類型)
+        self.hp_watch = None
+        if cfg.has_section('auto_report') and is_on(cfg['auto_report'].get('enabled', 'yes')):
+            for level in (hpwatch.YELLOW, hpwatch.RED):
+                text, _, kind = cfg['auto_report'].get(level, '').partition('|')
+                if text.strip():
+                    self.auto_texts[level] = (text.strip(), kind.strip() or 'info')
         keys = cfg['keys'] if cfg.has_section('keys') else {}
         self.quit_key = keys.get('quit', 'ctrl+alt+end')
         self.layout_key = keys.get('layout', 'ctrl+alt+home')
         ov = cfg['overlay'] if cfg.has_section('overlay') else {}
-        self.only_with_game = ov.get('only_when_game_focused', 'yes').lower() in ('1', 'yes', 'true', 'on')
-        self.exit_with_game = ov.get('exit_with_game', 'yes').lower() in ('1', 'yes', 'true', 'on')
-        self.show_hp = ov.get('show_hp_panel', 'off').lower() in ('all', 'yes', 'on')
+        self.only_with_game = is_on(ov.get('only_when_game_focused', 'yes'))
+        self.exit_with_game = is_on(ov.get('exit_with_game', 'yes'))
+        self.show_hp = is_on(ov.get('show_hp_panel', 'off'))
         self.watcher = GameWatcher()
         self._next_watch = 0
-        self.show_buttons = ov.get('show_buttons', 'yes').lower() in ('1', 'yes', 'true', 'on')
+        self.show_buttons = is_on(ov.get('show_buttons', 'yes'))
         self.members = 0
         self.connected = False
         self.notice = install_msg
@@ -990,6 +1031,12 @@ class App:
         bindings = [(self.quit_key, ('quit', None)), (self.layout_key, ('layout', None))]
         bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
         start_hotkeys(bindings)
+        if self.auto_texts and hpwatch.SUPPORTED and not self.console:
+            self.hp_watch = hpwatch.HpWatcher(
+                lambda: self.watcher.window, lambda level: events.put(('hp', level)),
+                scale=self.cfg['auto_report'].get('hp_scale', 'auto'),
+                snapshot_dir=os.path.join(HERE, '血量紀錄'))
+            self.hp_watch.start()
         if self.console:
             threading.Thread(target=self._console_input, daemon=True).start()
             while True:
@@ -1045,6 +1092,8 @@ class App:
                 self.on_message(data)
             elif kind == 'hotkey':
                 self.on_hotkey(*data)
+            elif kind == 'hp' and data in self.auto_texts:
+                self.on_hotkey('report', self.auto_texts[data])
         self.refresh_status()
 
     def on_message(self, m):
@@ -1127,6 +1176,9 @@ class App:
             parts.append('%d 人在線' % self.members)
         if grid:
             parts.append('格位：' + grid)
+        if self.hp_watch:
+            parts.append('自動血量：' + ('無法使用' if self.hp_watch.failed else {
+                hpwatch.GREEN: '綠', hpwatch.YELLOW: '黃', hpwatch.RED: '紅'}.get(self.hp_watch.level, '等待戰鬥')))
         if not self.mod_dir and not self.notice:
             parts.append('找不到遊戲資料夾（請檢查 game_dir）')
         if self.notice:
@@ -1147,7 +1199,7 @@ def main():
     ap.add_argument('--no-dialog', action='store_true', help='略過啟動對話框，直接用 config.ini')
     args = ap.parse_args()
     cfg = load_config()
-    for sec in ('connection', 'game', 'keys', 'reports', 'overlay'):
+    for sec in ('connection', 'game', 'keys', 'reports', 'auto_report', 'overlay'):
         if not cfg.has_section(sec):
             cfg.add_section(sec)
     if not args.no_dialog and not args.console:

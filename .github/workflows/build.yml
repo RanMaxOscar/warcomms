@@ -19,6 +19,10 @@ jobs:
         env:
           PYTHONUTF8: '1'
         run: python tests/overlay_smoke.py shots
+      - name: 檢查自動血量回報
+        env:
+          PYTHONUTF8: '1'
+        run: python tests/hp_smoke.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
