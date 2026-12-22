@@ -29,6 +29,9 @@ r.after(300, r.focus_force); r.mainloop()
 '''
 
 
+GAME_COLOR = (0x1d, 0x3b, 0x53)
+
+
 def click(app, x, y):
     if wc.IS_WIN:
         import ctypes
@@ -108,6 +111,11 @@ def main():
         assert [m['text'] for m in sent] == ['需要支援'], sent
         assert foreground() == before, '點按鈕後遊戲失去焦點'
         shot('member')
+        if wc.IS_WIN:
+            from PIL import ImageGrab
+            img = ImageGrab.grab().convert('RGB')
+            assert img.getpixel((int(app.overlay.sw * 0.7), int(app.overlay.sh * 0.5))) == GAME_COLOR, '疊加層沒有透明'
+            assert img.getpixel((panel.pos[0] + 1, panel.pos[1] + 1)) != GAME_COLOR, '按鈕沒有顯示'
         spin(app, 1.2)
         assert panel.rows['需要支援'][2].cget('text') == 'Ctrl+數字鍵3'
 

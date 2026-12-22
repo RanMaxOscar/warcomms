@@ -901,16 +901,18 @@ def start_tray(on_layout, on_quit):
 
 
 def beep(kind='info'):
-    if IS_WIN:
+    if not IS_WIN:
+        print('\a', end='', flush=True)
+        return
+
+    def play():
         try:
             import winsound
-            # Beep 會卡住呼叫端，放到背景執行緒避免連續回報時畫面停頓
-            freq = 880 if kind in ('danger', 'help') else 660
-            threading.Thread(target=winsound.Beep, args=(freq, 120), daemon=True).start()
+            winsound.Beep(880 if kind in ('danger', 'help') else 660, 120)
         except Exception:
-            pass
-    else:
-        print('\a', end='', flush=True)
+            pass  # 沒有音效裝置時不影響使用
+    # Beep 會卡住呼叫端，放到背景執行緒避免連續回報時畫面停頓
+    threading.Thread(target=play, daemon=True).start()
 
 
 # ---------------------------------------------------------------- 啟動對話框
