@@ -148,6 +148,9 @@ def main():
         assert len(sent) == n
         app.on_hotkey('layout', None)
         assert 'buttons_pos' in open(wc.CONFIG_PATH, encoding='utf-8').read()
+        wc.events.put(('hp', 58))   # 自動血量回報
+        spin(app, 0.2)
+        assert (sent[-1]['text'], sent[-1]['kind']) == ('我血剩 58%', 'hp'), sent[-1]
         # 隱藏再顯示（切出再切回遊戲）後仍不搶焦點
         app.overlay.set_visible(False)
         spin(app, 0.2)
@@ -165,7 +168,8 @@ def main():
         app.on_message({'type': 'roster', 'members': [{}, {}, {}]})
         for name, slot, grid, text, kind in [
                 ('小明', 'BB1', None, '我已就位', 'status'), ('滄影', 'DD1', 'D5', '前方發現 DD', 'enemy'),
-                ('阿海', 'CA2', None, '需要支援', 'help'), ('滄影', 'DD1', 'D6', '我被雷達了', 'danger')]:
+                ('阿海', 'CA2', None, '需要支援', 'help'), ('滄影', 'DD1', 'D6', '我被雷達了', 'danger'),
+                ('阿海', 'CA2', None, '我血剩 38%', 'hp')]:
             app.on_message({'type': 'report', 'name': name, 'slot': slot, 'grid': grid, 'text': text, 'kind': kind})
         spin(app, 0.8)
         rows = app.overlay.report_rows

@@ -7,7 +7,7 @@ WarComms 夥伴程式
   - 連上雲端房間（Cloudflare Worker），收發狀態回報
   - 讀取遊戲內模組寫出的 position.json，回報時自動附上自己的格位
   - 用全域快捷鍵，或直接點遊戲畫面上的按鈕送出回報（不攔截遊戲、不讀遊戲記憶體）
-  - 看畫面左下角自己的血量顏色，變黃血或紅血時自動回報（可關閉）
+  - 從畫面左下角自己的血條算出剩餘血量，低於設定的百分比時自動回報（可關閉）
   - 把同房間所有人的回報直接顯示在遊戲畫面上（不分指揮或隊員）
   - P0 驗證：寫出 inbox_test.txt，讓遊戲內模組測試能否讀外部檔
 
@@ -39,7 +39,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.5.1'
+VERSION = '0.6.0'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -85,11 +85,12 @@ ctrl+numpad7 = 我已就位 | status
 ctrl+numpad8 = 敵方開煙 | enemy
 
 [auto_report]
-; 自動回報自己的血量：看畫面左下角自己船隻圖示的顏色，變黃或變紅時送出一則回報（yes / no）
+; 自動回報自己的血量：從畫面左下角自己船隻的血條算出百分比，低於門檻時送出一則回報（yes / no）
 enabled = yes
-; 格式：回報內容 | 類型；留空就不回報那一種
-yellow = 我黃血了 | help
-red = 我紅血了 | danger
+; 低於這些百分比時回報，用逗號分隔
+thresholds = 60, 40, 10
+; 回報內容，{percent} 會換成當下的百分比
+text = 我血剩 {percent}%
 ; 遊戲介面縮放倍率：auto 會自動尋找，找不到時可填 1、1.25、1.5 等數字
 hp_scale = auto
 
@@ -151,6 +152,9 @@ def load_config():
         cfg.remove_option('keys', 'ack')
     if cfg.has_section('connection'):
         cfg.remove_option('connection', 'role')
+    if cfg.has_section('auto_report'):   # v0.5 依顏色回報的設定
+        cfg.remove_option('auto_report', 'yellow')
+        cfg.remove_option('auto_report', 'red')
     # 舊版設定檔缺少的區段，用內建預設補上
     defaults = configparser.ConfigParser(interpolation=None)
     defaults.optionxform = str
@@ -160,6 +164,9 @@ def load_config():
             cfg.add_section(sec)
             for k, v in defaults[sec].items():
                 cfg[sec][k] = v
+        elif sec == 'auto_report':
+            for k, v in defaults[sec].items():
+                cfg[sec].setdefault(k, v)
     if cfg.has_section('game'):
         gd = cfg['game'].get('game_dir', '')
         if not os.path.isdir(os.path.join(gd, 'bin')):
@@ -539,7 +546,8 @@ class GameWatcher:
 
 # ---------------------------------------------------------------- 疊加層
 
-KIND_COLORS = {'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
+HP_BOX = '#d32f2f'   # 自動血量回報的底色
+KIND_COLORS = {'hp': '#ffffff', 'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
 
 
 def kind_color(kind):
@@ -888,14 +896,17 @@ class Overlay:
                 self.panel.set_visible(visible)
 
     def add_report(self, meta, text, kind):
-        """回報卡：左側類型色條、小字時間與位置、大字內容；新的在最上面，不加底色。"""
-        bg = self.TRANSPARENT
+        """回報卡：左側類型色條、小字時間與位置、大字內容；新的在最上面。
+
+        一般回報是無底黃字；自動血量回報用紅底白字，一眼就能和其他訊息分開。"""
+        hp = kind == 'hp'
+        bg, fg = (HP_BOX, '#ffffff') if hp else (self.TRANSPARENT, self.color)
         row = self.tk.Frame(self.report_frame, bg=bg)
         self.tk.Frame(row, bg=kind_color(kind), width=5).pack(side='left', fill='y')
         labels = [
-            self.tk.Label(row, text=meta, fg=self.color, bg=bg, anchor='w', padx=8, pady=0,
+            self.tk.Label(row, text=meta, fg=fg, bg=bg, anchor='w', padx=8, pady=0,
                           font=(self.font, max(self.report_font_size - 5, 9), 'bold')),
-            self.tk.Label(row, text=text, fg=self.color, bg=bg, anchor='w', padx=8, pady=0, justify='left',
+            self.tk.Label(row, text=text, fg=fg, bg=bg, anchor='w', padx=8, pady=0, justify='left',
                           wraplength=int(self.sw * 0.3), font=(self.font, self.report_font_size, 'bold')),
         ]
         for lbl in labels:
@@ -930,7 +941,7 @@ class Overlay:
                 continue
             if age > self.report_seconds * 0.7:  # 快消失前先變暗，一眼分得出新舊
                 for lbl in labels:
-                    lbl.config(fg='#8f7a35')
+                    lbl.config(fg='#8f7a35' if lbl.cget('bg') != HP_BOX else '#f0b4b4')
             keep.append((t, row, labels))
         self.report_rows = keep
 
@@ -961,7 +972,7 @@ def beep(kind='info'):
     def play():
         try:
             import winsound
-            winsound.Beep(880 if kind in ('danger', 'help') else 660, 120)
+            winsound.Beep(880 if kind in ('danger', 'help', 'hp') else 660, 120)
         except Exception:
             pass  # 沒有音效裝置時不影響使用
     # Beep 會卡住呼叫端，放到背景執行緒避免連續回報時畫面停頓
@@ -990,7 +1001,8 @@ def setup_dialog(cfg):
         e.grid(row=i, column=1, padx=8, pady=4)
         fields[k] = e
     auto = tk.BooleanVar(value=is_on(cfg['auto_report'].get('enabled', 'yes')))
-    ttk.Checkbutton(root, text='變黃血或紅血時自動回報', variable=auto).grid(
+    levels = '、'.join('%d%%' % t for t in hpwatch.parse_thresholds(cfg['auto_report'].get('thresholds', '')))
+    ttk.Checkbutton(root, text='血量低於 %s 時自動回報' % levels, variable=auto).grid(
         row=len(rows), column=1, sticky='w', padx=8, pady=4)
     problem = tk.Label(root, text='', fg='#c62828', wraplength=520, justify='left')
     result = {}
@@ -1033,13 +1045,10 @@ class App:
             for hk, val in cfg['reports'].items():
                 text, _, kind = val.partition('|')
                 self.reports.append((hk, text.strip(), (kind.strip() or 'info')))
-        self.auto_texts = {}  # 血量顏色 → (內容, 類型)
         self.hp_watch = None
-        if cfg.has_section('auto_report') and is_on(cfg['auto_report'].get('enabled', 'yes')):
-            for level in (hpwatch.YELLOW, hpwatch.RED):
-                text, _, kind = cfg['auto_report'].get(level, '').partition('|')
-                if text.strip():
-                    self.auto_texts[level] = (text.strip(), kind.strip() or 'info')
+        auto = cfg['auto_report'] if cfg.has_section('auto_report') else {}
+        self.hp_text = auto.get('text', '').strip() or '我血剩 {percent}%'
+        self.auto_hp = is_on(auto.get('enabled', 'yes'))
         keys = cfg['keys'] if cfg.has_section('keys') else {}
         self.quit_key = keys.get('quit', 'ctrl+alt+end')
         self.layout_key = keys.get('layout', 'ctrl+alt+home')
@@ -1064,9 +1073,10 @@ class App:
         bindings = [(self.quit_key, ('quit', None)), (self.layout_key, ('layout', None))]
         bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
         start_hotkeys(bindings)
-        if self.auto_texts and hpwatch.SUPPORTED and not self.console:
+        if self.auto_hp and hpwatch.SUPPORTED and not self.console:
             self.hp_watch = hpwatch.HpWatcher(
-                lambda: self.watcher.window, lambda level: events.put(('hp', level)),
+                lambda: self.watcher.window, lambda percent: events.put(('hp', percent)),
+                thresholds=hpwatch.parse_thresholds(self.cfg['auto_report'].get('thresholds', '')),
                 scale=self.cfg['auto_report'].get('hp_scale', 'auto'),
                 snapshot_dir=os.path.join(HERE, '血量紀錄'))
             self.hp_watch.start()
@@ -1130,8 +1140,8 @@ class App:
                 self.on_message(data)
             elif kind == 'hotkey':
                 self.on_hotkey(*data)
-            elif kind == 'hp' and data in self.auto_texts:
-                self.on_hotkey('report', self.auto_texts[data])
+            elif kind == 'hp':
+                self.on_hotkey('report', (self.hp_text.replace('{percent}', str(data)), 'hp'))
         self.refresh_status()
 
     def on_message(self, m):
@@ -1215,10 +1225,9 @@ class App:
         if grid:
             parts.append('格位：' + grid)
         if self.hp_watch:
-            parts.append('自動血量：' + ('無法使用' if self.hp_watch.failed else {
-                hpwatch.GREEN: '綠', hpwatch.YELLOW: '黃', hpwatch.RED: '紅'}.get(self.hp_watch.level, '等待戰鬥')))
-        if not self.mod_dir and not self.notice:
-            parts.append('找不到遊戲資料夾（請檢查 game_dir）')
+            percent = self.hp_watch.percent
+            parts.append('自動血量：' + ('無法使用' if self.hp_watch.failed else
+                                     '等待戰鬥' if percent is None else '%d%%' % percent))
         if self.notice:
             parts.append(self.notice)
         text = '　'.join(parts)

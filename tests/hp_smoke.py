@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """自動血量回報檢查。
 
-用真實戰鬥截圖的左下角（tests/fixtures）改色，模擬綠血、黃血、紅血，確認：
-  - 判斷：顏色正確、各種介面縮放都找得到、沒有血條的畫面不會誤判
-  - 規則：變嚴重才回報、不重複、短暫閃爍與切出遊戲不誤報
+用真實戰鬥截圖的左下角（tests/fixtures）確認：
+  - 判讀：兩張滿血、一張 23535/34150（68.9%，船上著火）的真實截圖，百分比誤差不超過 2；
+    再用滿血圖模擬各種血量與介面縮放
+  - 規則：低於門檻才回報、不重複、短暫跳動與切出遊戲不誤報
   - 擷取：把圖片顯示在螢幕上，真的從螢幕讀回來（Windows 用 GDI，Linux 用 Pillow）
 
-黃血、紅血的顏色取自遊戲其他介面的橘黃與紅色，不是真實的黃血／紅血截圖。
+紅血的顏色取自遊戲其他介面的紅色，不是真實的紅血截圖。
 用法：python tests/hp_smoke.py（需要顯示器）
 """
 import os
@@ -27,18 +28,22 @@ def fixture(name):
     return Image.open(os.path.join(ROOT, 'tests', 'fixtures', name + '.png')).convert('RGB')
 
 
-def recolor(image, level, remain):
-    """把血量圖示與數字改成黃／紅，並讓右側（失去的血量）變暗。"""
-    out, px = image.copy(), None
+def damaged(image, percent):
+    """把滿血圖改成剩下 percent%：依血量換色，並讓右側失去的部分變暗。"""
+    level = hp.GREEN if percent >= 75 else hp.YELLOW if percent >= 30 else hp.RED
+    ship = [x for x in range(30, 222) if any(
+        hp.color_class(*image.getpixel((x, y))) == hp.GREEN for y in range(53, 70))]
+    edge = ship[0] + (ship[-1] + 1 - ship[0]) * percent / 100.0
+    out = image.copy()
     px = out.load()
     for y in range(30, 95):
         for x in range(30, 470):
             r, g, b = px[x, y]
             if hp.color_class(r, g, b) == hp.GREEN:
-                shade = g / 228.0
-                lost = y < 72 and x > 45 + 155 * remain
-                color = (50, 55, 60) if lost else TARGET[level]
-                px[x, y] = tuple(min(255, int(c * shade)) for c in color)
+                if y < 72 and x >= edge:
+                    px[x, y] = (50, 55, 60)
+                elif level != hp.GREEN:
+                    px[x, y] = tuple(min(255, int(c * g / 228.0)) for c in TARGET[level])
     return out
 
 
@@ -79,41 +84,61 @@ def play(grabber, frames, scale='auto'):
         end = now + seconds
         while now < end:
             watcher.step(grabber, now)
-            now += watcher.TRACK_INTERVAL if watcher.level else watcher.SCAN_INTERVAL
+            now += watcher.SCAN_INTERVAL if watcher.percent is None else watcher.TRACK_INTERVAL
     return reports, watcher
 
 
-def test_logic():
-    for name in ('hud_dd', 'hud_ca'):
-        green = fixture(name)
-        yellow, red = recolor(green, hp.YELLOW, 0.55), recolor(green, hp.RED, 0.2)
-        for size, scale in (((1920, 1080), 1.0), ((2560, 1440), 1.0), ((2560, 1440), 4 / 3.0),
-                            ((3840, 2160), 2.0), ((1600, 900), 900 / 1080.0), ((1920, 1200), 1.25)):
-            g, y, r = [screen(i, size, scale) for i in (green, yellow, red)]
-            got, w = play(ImageGrabber(g), [(g, 5), (y, 4), (r, 4)])
-            assert got == [hp.YELLOW, hp.RED], (name, size, scale, got, w.scale)
-            assert abs(w.scale - scale) < 0.03, (name, size, scale, w.scale)
+SIZES = [((1920, 1080), 1.0), ((2560, 1440), 1.0), ((2560, 1440), 4 / 3.0),
+         ((3840, 2160), 2.0), ((1600, 900), 900 / 1080.0), ((1920, 1200), 1.25)]
 
-    full = (1920, 1080)
-    g, y, r = [screen(i, full) for i in (green, yellow, red)]
+
+def test_reading():
+    ca, dd = fixture('hud_ca'), fixture('hud_dd')
+    burning = fixture('hud_yellow_fire')
+    cases = [(ca, ca, 100), (dd, dd, 100), (burning, burning, 100 * 23535 / 34150.0)]
+    cases += [(base, damaged(base, p), p) for base in (ca, dd) for p in (90, 61, 59, 41, 39, 20, 11, 9, 4)]
+    worst = 0
+    for size, scale in SIZES:
+        for before, image, truth in cases:
+            grabber = ImageGrabber(screen(before, size, scale))
+            _, watcher = play(grabber, [(grabber.image, 3), (screen(image, size, scale), 1)])
+            assert watcher.percent is not None, (size, scale, truth, '找不到血條')
+            assert abs(watcher.scale - scale) < 0.03, (size, scale, watcher.scale)
+            worst = max(worst, abs(watcher.percent - truth))
+            assert abs(watcher.percent - truth) <= 2, (size, scale, truth, watcher.percent)
+    print('判讀：通過（最大誤差 %.1f%%）' % worst)
+
+
+def test_rules():
+    base, full = fixture('hud_ca'), (1920, 1080)
+    ship = {p: screen(damaged(base, p), full) for p in (100, 80, 63, 58, 50, 35, 8)}
     sea = screen(Image.new('RGB', (480, 320), (60, 80, 100)), full)
     fire = sea.copy()   # 火光、夕陽：鮮豔但顏色很雜
     noise = Image.effect_noise((480, 320), 90)
     fire.paste(Image.merge('RGB', (noise.point(lambda v: 255), noise, noise.point(lambda v: v // 4))), (0, 760))
-    grab = ImageGrabber(g)
-    assert play(grab, [(sea, 5), (fire, 5)])[1].level is None, '沒有血條不該進入戰鬥狀態'
-    assert play(grab, [(y, 5)])[0] == [], '沒先看過綠血時不回報'
-    assert play(grab, [(g, 5), (fire, 3), (g, 3)])[0] == [], '火光蓋住血條不該誤報'
-    assert play(grab, [(g, 5), (r, 0.8), (g, 3)])[0] == [], '短暫閃紅不該回報'
-    assert play(grab, [(g, 5), (r, 4)])[0] == [hp.RED], '直接掉到紅血只回報紅血'
-    dying = screen(recolor(green, hp.RED, 0.03), full)
-    assert play(grab, [(g, 5), (dying, 4)])[0] == [hp.RED], '血量極低也要回報'
-    assert play(grab, [(g, 5), (y, 4), (g, 4), (y, 4)])[0] == [hp.YELLOW], '補血後短時間再變黃不重複'
-    assert play(grab, [(g, 5), (y, 4), (g, 40), (y, 4)])[0] == [hp.YELLOW] * 2
-    assert play(grab, [(g, 5), (y, 4), (None, 60), (y, 4)])[0] == [hp.YELLOW], '切出再切回不重複回報'
-    got, w = play(grab, [(g, 5), (y, 4), (sea, 10), (g, 5), (y, 4)])
-    assert got == [hp.YELLOW] * 2, '下一場要重新開始'
-    print('判斷與規則：通過')
+    grab = ImageGrabber(sea)
+
+    def run(*frames):
+        frames = [(f if f is None or isinstance(f, Image.Image) else ship[f], t) for f, t in frames]
+        reports, watcher = play(grab, frames)
+        return [min(ship, key=lambda p: abs(p - r)) for r in reports], watcher
+
+    assert run((sea, 5), (fire, 5))[1].percent is None, '沒有血條不該進入戰鬥狀態'
+    assert run((100, 5), (80, 5), (63, 5))[0] == [], '高於門檻不回報'
+    assert run((100, 5), (58, 4), (50, 4), (35, 4), (8, 4))[0] == [58, 35, 8], '每個門檻各回報一次'
+    assert run((100, 5), (35, 5))[0] == [35], '一次掉過兩個門檻只回報一次'
+    assert run((35, 6))[0] == [], '中途開啟時不補報'
+    assert run((35, 6), (8, 4))[0] == [8]
+    assert run((100, 5), (fire, 3), (100, 3))[0] == [], '火光蓋住血條不該誤報'
+    assert run((100, 5), (35, 0.8), (100, 3))[0] == [], '短暫跳動不該回報'
+    assert run((100, 5), (58, 4), (63, 40), (58, 4))[0] == [58], '在門檻附近來回不重複'
+    assert run((100, 5), (58, 4), (80, 4), (58, 4))[0] == [58], '30 秒內不重複'
+    assert run((100, 5), (58, 4), (80, 40), (58, 4))[0] == [58, 58], '補血後再掉下來要重新回報'
+    assert run((100, 5), (58, 4), (None, 60), (58, 4))[0] == [58], '切出再切回不重複回報'
+    assert run((100, 5), (58, 4), (sea, 10), (100, 5), (58, 4))[0] == [58, 58], '下一場重新開始'
+    assert hp.parse_thresholds('60、40, 10%') == [60, 40, 10]
+    assert hp.parse_thresholds('abc') == [60, 40, 10]
+    print('規則：通過')
 
 
 class PillowGrabber:
@@ -124,7 +149,7 @@ class PillowGrabber:
 
 
 def test_screen():
-    """真的從螢幕擷取：全螢幕視窗依序顯示綠、黃、紅。"""
+    """真的從螢幕擷取：全螢幕視窗依序顯示滿血、真實的 69%、35%、8%。"""
     import tkinter as tk
     import io
     grabber = hp.ScreenGrabber() if hp.SUPPORTED else PillowGrabber()
@@ -147,7 +172,7 @@ def test_screen():
     watcher = hp.HpWatcher(lambda: window, reports.append, snapshot_dir=folder)
     green = fixture('hud_ca')
     spent = []
-    for image in (green, recolor(green, hp.YELLOW, 0.6), recolor(green, hp.RED, 0.25)):
+    for image in (green, fixture('hud_yellow_fire'), damaged(green, 35), damaged(green, 8)):
         png = io.BytesIO()
         screen(image, size).save(png, 'PNG')
         photo = tk.PhotoImage(data=png.getvalue())
@@ -161,11 +186,13 @@ def test_screen():
             time.sleep(0.2)
     root.destroy()
     print('單次擷取＋判斷：平均 %.0f ms、最久 %.0f ms' % (1000 * sum(spent) / len(spent), 1000 * max(spent)))
-    assert reports == [hp.YELLOW, hp.RED], reports
-    assert len(os.listdir(folder)) == 3, '應該存下綠、黃、紅各一張紀錄'
+    print('回報：', reports)
+    assert len(reports) == 2 and abs(reports[0] - 35) <= 1 and abs(reports[1] - 8) <= 1, reports
+    assert len(os.listdir(folder)) == 3, '應該存下開場與兩次回報的紀錄'
     print('螢幕擷取：通過')
 
 
 if __name__ == '__main__':
-    test_logic()
+    test_reading()
+    test_rules()
     test_screen()

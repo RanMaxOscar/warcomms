@@ -1,19 +1,24 @@
 # -*- coding: utf-8 -*-
-"""從遊戲畫面判斷「自己」的血量顏色（綠／黃／紅）。
+"""從遊戲畫面算出「自己」的剩餘血量百分比。
 
-只擷取畫面左下角自己船隻的血量圖示那一小塊，看它是什麼顏色；
+只擷取畫面左下角自己船隻的血量圖示那一小塊。船隻側影從船尾（左）往船頭（右）填色，
+填色的長度占整艘船的比例就是剩餘血量；
 不讀遊戲記憶體、不看敵方資訊，也不對遊戲做任何操作。影像只在本機處理。
 """
 import os
+import re
 import sys
 import threading
 import time
 
 GREEN, YELLOW, RED = 'green', 'yellow', 'red'
-SEVERITY = {GREEN: 0, YELLOW: 1, RED: 2}
+DEFAULT_THRESHOLDS = (60, 40, 10)
 
 # 遊戲介面 100% 時的位置，以遊戲視窗「左下角」為原點（左, 上, 右, 下），上下為離底部的距離
-SILHOUETTE = (30, 290, 222, 249)   # 船隻側影，血量顏色就是側影的顏色
+SILHOUETTE = (30, 290, 222, 249)   # 船隻側影
+HULL = (30, 267, 222, 250)         # 側影的船身部分，用來找船尾
+KEEL = (30, 259, 222, 250)         # 船身最下緣，著火等圖示不會蓋到，用來找填色的盡頭
+CENTER = 124.5                     # 每艘船的側影都以這裡為中心左右對稱擺放
 DIGITS = (110, 243, 460, 229)      # 側影下方的目前血量數字
 
 
@@ -46,10 +51,11 @@ class Frame:
     def __init__(self, width, height, data):
         self.width, self.height, self.data = width, height, data
 
-    def dominant(self, box, step=1):
-        """box 內數量最多的介面顏色，回傳 (顏色, 像素數, 最左, 最右)；沒有則 (None, 0, 0, 0)。
+    def dominant(self, box, step=1, share=0.5):
+        """box 內數量最多的介面顏色，回傳 (顏色, [(x, y), ...])；沒有則 (None, [])。
 
-        介面的顏色幾乎是單一色，火光、夕陽等背景則很雜，所以只計算和中位色相近的像素。"""
+        介面的顏色幾乎是單一色，火光、夕陽等背景則很雜，所以只留下和中位色相近的像素，
+        而且要占同類顏色的 share 以上才採用。"""
         left, top, right, bottom = box
         found = {GREEN: [], YELLOW: [], RED: []}
         data, width = self.data, self.width
@@ -60,16 +66,15 @@ class Frame:
                 b, g, r = data[i], data[i + 1], data[i + 2]
                 kind = color_class(r, g, b)
                 if kind:
-                    found[kind].append((r, g, b, x))
-        best = (None, 0, 0, 0)
+                    found[kind].append((r, g, b, x, y))
+        best = (None, [])
         for kind, pixels in found.items():
-            if len(pixels) <= best[1]:
+            if len(pixels) <= len(best[1]):
                 continue
             mid = [sorted(p[c] for p in pixels)[len(pixels) // 2] for c in range(3)]
-            near = [p[3] for p in pixels if all(abs(p[c] - mid[c]) <= 24 for c in range(3))]
-            # 真正的血條幾乎整塊同色；分散就是背景，寧可這次不判斷
-            if len(near) * 2 >= len(pixels) and len(near) > best[1]:
-                best = (kind, len(near), min(near), max(near))
+            near = [p[3:] for p in pixels if all(abs(p[c] - mid[c]) <= 24 for c in range(3))]
+            if len(near) >= len(pixels) * share and len(near) > len(best[1]):
+                best = (kind, near)
         return best
 
 
@@ -85,72 +90,112 @@ def _box(area, scale):
     return left - ox, oy - top, right - ox, oy - bottom
 
 
-def read_level(frame, scale):
-    """回傳 (側影顏色或 None, 是否確定在戰鬥中)。
+def _columns(pixels, box, least):
+    """box 內，至少有 least 個像素的直排。"""
+    _, top, _, bottom = box
+    counts = {}
+    for x, y in pixels:
+        if top <= y < bottom:
+            counts[x] = counts.get(x, 0) + 1
+    return sorted(x for x, n in counts.items() if n >= least)
 
-    側影與數字同時是綠色才算確定在戰鬥中，避免把港口或讀取畫面誤認成血量。"""
+
+class Reading:
+    """一次判讀：percent 剩餘血量、stern 船尾位置、confirmed 是否確定是戰鬥中的血條。"""
+
+    def __init__(self, percent, stern, confirmed):
+        self.percent, self.stern, self.confirmed = percent, stern, confirmed
+
+
+def read_hp(frame, scale):
+    """算出剩餘血量；看不到血條時回傳 None。
+
+    側影和下方數字是同一種顏色、長度也合理才算 confirmed，避免把港口或讀取畫面誤認成血條。"""
     step = max(1, int(scale))
     unit = scale * scale / (step * step)
-    kind, count, left, right = frame.dominant(_box(SILHOUETTE, scale), step)
-    if count < 40 * unit:
-        # 血量極低時側影幾乎沒有顏色，改看數字
-        kind, count, _, _ = frame.dominant(_box(DIGITS, scale), step)
-        return (kind, False) if count >= 60 * unit else (None, False)
+    kind, pixels = frame.dominant(_box(SILHOUETTE, scale), step)
+    if len(pixels) < 12 * unit:
+        return None
+    rows = scale / step      # 介面 100% 時的 1 個像素，在這裡是幾個取樣點
+    hull = _columns(pixels, _box(HULL, scale), max(2 * rows, 1))
+    if not hull:
+        return None
+    stern = hull[0]
+    keel = _columns(pixels, _box(KEEL, scale), max(3 * rows, 1)) or hull
+    filled = keel[-1] + step - stern
+    length = 2 * (CENTER - SILHOUETTE[0]) * scale - 2 * stern
+    if filled > 0.85 * length:   # 船頭是斜的，接近滿血時下緣比甲板短
+        filled = hull[-1] + step - stern
+    if length < 100 * scale or filled <= 0:
+        return None
+    percent = min(100, max(1, int(round(100.0 * filled / length))))
+    solid = sum(1 for x in hull if x <= keel[-1]) * step >= 0.8 * filled
     confirmed = False
-    if kind == GREEN and count >= 500 * unit and right - left >= 60 * scale:
-        digit_kind, digits, _, _ = frame.dominant(_box(DIGITS, scale), step)
-        confirmed = digit_kind == GREEN and digits >= 60 * unit
-    return kind, confirmed
+    if solid and len(pixels) >= 100 * unit:
+        digit_kind, digits = frame.dominant(_box(DIGITS, scale), step, share=0.33)  # 筆畫細，邊緣混色多
+        confirmed = digit_kind == kind and len(digits) >= 60 * unit
+    return Reading(percent, stern, confirmed)
 
 
 class HpTracker:
-    """把每次讀到的顏色變成「該不該回報」。
+    """把每次讀到的百分比變成「該不該回報」。
 
-    顏色要穩定一段時間才算數；只有變嚴重才回報，補血回綠不回報；
-    在黃綠之間來回跳動時，同一種顏色短時間內不重複回報。"""
+    低於門檻並維持一段時間才算數；一次掉過好幾個門檻只回報一次。
+    補血超過門檻一截之後，再掉下來才會重新回報。"""
     STABLE = 1.2
     GONE = 5.0
     COOLDOWN = 30.0
+    REARM = 5       # 補血到「門檻 + 5%」以上才重新啟用
 
-    def __init__(self):
+    def __init__(self, thresholds=DEFAULT_THRESHOLDS):
+        self.thresholds = sorted(thresholds, reverse=True)
         self.reset()
 
     def reset(self):
-        self.level = None         # None 表示不在戰鬥中
-        self._candidate = None    # (顏色, 開始時間)
+        self.percent = None       # None 表示不在戰鬥中
+        self._seen_since = None
+        self._below_since = None
         self._last_seen = None
-        self._reported = {}
+        self._fired = {}          # 已回報的門檻 → 時間
 
     def pause(self, now):
         """遊戲不在前景時看不到血條，保留目前狀態。"""
         self._last_seen = now
-        self._candidate = None
+        self._seen_since = self._below_since = None
 
-    def update(self, now, kind, confirmed):
-        """回傳需要回報的顏色（YELLOW／RED）或 None。"""
-        if kind is None:
-            self._candidate = None
-            if self.level and now - self._last_seen >= self.GONE:
+    def update(self, now, percent, confirmed):
+        """回傳需要回報的百分比，或 None。"""
+        if percent is None:
+            self._seen_since = self._below_since = None
+            if self.percent is not None and now - self._last_seen >= self.GONE:
                 self.reset()      # 戰鬥結束或被擊沉
             return None
-        self._last_seen = now
-        if self.level is None and not confirmed:
-            self._candidate = None
+        if self.percent is None:
+            if not confirmed:
+                self._seen_since = None
+                return None
+            if self._seen_since is None:
+                self._seen_since = now
+            if now - self._seen_since < self.STABLE:
+                return None
+            # 剛找到血條：已經低於的門檻不補報，避免中途開啟程式時誤報
+            self._fired = {t: now for t in self.thresholds if percent < t}
+        self.percent, self._last_seen = percent, now
+        for t in [t for t in self._fired if percent >= t + self.REARM]:
+            if now - self._fired[t] >= self.COOLDOWN:
+                del self._fired[t]
+        if not any(percent < t and t not in self._fired for t in self.thresholds):
+            self._below_since = None
             return None
-        if kind == self.level:
-            self._candidate = None
+        if self._below_since is None:
+            self._below_since = now
+        if now - self._below_since < self.STABLE:
             return None
-        if self._candidate is None or self._candidate[0] != kind:
-            self._candidate = (kind, now)
-        if now - self._candidate[1] < self.STABLE:
-            return None
-        previous, self.level, self._candidate = self.level, kind, None
-        if previous is None or SEVERITY[kind] < SEVERITY[previous]:
-            return None
-        if now - self._reported.get(kind, -self.COOLDOWN) < self.COOLDOWN:
-            return None
-        self._reported[kind] = now
-        return kind
+        self._below_since = None
+        for t in self.thresholds:
+            if percent < t:
+                self._fired[t] = now
+        return percent
 
 
 class ScreenGrabber:
@@ -213,11 +258,12 @@ class ScreenGrabber:
 
 
 class HpWatcher:
-    """背景執行緒：定時看一次血條，變黃或變紅時呼叫 on_report(顏色)。"""
+    """背景執行緒：定時看一次血條，低於門檻時呼叫 on_report(百分比)。"""
     SCAN_INTERVAL = 1.0     # 還沒找到血條
     TRACK_INTERVAL = 0.4    # 戰鬥中
 
-    def __init__(self, get_window, on_report, scale='auto', snapshot_dir=None, grabber_factory=ScreenGrabber):
+    def __init__(self, get_window, on_report, thresholds=DEFAULT_THRESHOLDS, scale='auto', snapshot_dir=None,
+                 grabber_factory=ScreenGrabber):
         """get_window()：遊戲在前景時回傳視窗代碼，否則 None。"""
         self.get_window, self.on_report = get_window, on_report
         self.snapshot_dir, self.grabber_factory = snapshot_dir, grabber_factory
@@ -226,12 +272,14 @@ class HpWatcher:
         except ValueError:
             self.fixed_scale = None
         self.scale = None
-        self.tracker = HpTracker()
+        self.stern = None     # 這場的船尾位置，用來排除背景雜訊
+        self.tracker = HpTracker(thresholds)
         self.failed = False
 
     @property
-    def level(self):
-        return self.tracker.level
+    def percent(self):
+        """目前剩餘血量；不在戰鬥中為 None。"""
+        return self.tracker.percent
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
@@ -247,7 +295,7 @@ class HpWatcher:
                 self.step(grabber, time.monotonic())
             except Exception:  # 擷取失敗不影響其他功能，下次再試
                 pass
-            time.sleep(self.TRACK_INTERVAL if self.level else self.SCAN_INTERVAL)
+            time.sleep(self.TRACK_INTERVAL if self.percent is not None else self.SCAN_INTERVAL)
 
     def scales(self, height):
         if self.fixed_scale:
@@ -271,42 +319,47 @@ class HpWatcher:
         if not rect:
             self.tracker.pause(now)
             return
-        if self.level is None:
-            # 還不在戰鬥中：逐一嘗試介面縮放，找到側影與數字都是綠色的那個
-            candidates = [self.scale] if self.scale and self.tracker._candidate else self.scales(rect[3])
-        else:
-            candidates = [self.scale]
-        for scale in candidates:
+        searching = self.percent is None
+        frame = percent = None
+        confirmed = False
+        # 還不在戰鬥中：逐一嘗試介面縮放，找到血條與數字都符合的那個
+        for scale in (self.scales(rect[3]) if searching else [self.scale]):
             frame = self._capture(grabber, rect, scale)
-            if frame is None:
+            reading = read_hp(frame, scale) if frame else None
+            if reading is None:
                 continue
-            kind, confirmed = read_level(frame, scale)
-            if self.level is not None or confirmed:
-                self.scale = scale
-                break
-        else:
-            frame, kind, confirmed = None, None, False
-        before = self.level
-        report = self.tracker.update(now, kind, confirmed)
-        if self.level and self.level != before:
+            if searching and reading.confirmed:
+                self.scale, self.stern = scale, reading.stern
+            elif searching or abs(reading.stern - self.stern) > 4 * scale:
+                continue
+            percent, confirmed = reading.percent, reading.confirmed
+            break
+        report = self.tracker.update(now, percent, confirmed)
+        if report is not None or (searching and self.percent is not None):
             self._snapshot(frame)
-        if report:
+        if report is not None:
             self.on_report(report)
 
     def _snapshot(self, frame):
-        """顏色改變時存下那一小塊畫面，方便事後核對判斷是否正確；只留最近 20 張。"""
+        """找到血條與回報時存下那一小塊畫面，方便事後核對判斷是否正確；只留最近 20 張。"""
         if not self.snapshot_dir or frame is None:
             return
         try:
             from PIL import Image
             os.makedirs(self.snapshot_dir, exist_ok=True)
             image = Image.frombytes('RGB', (frame.width, frame.height), frame.data, 'raw', 'BGRX')
-            image.save(os.path.join(self.snapshot_dir, '%s_%s.png' % (time.strftime('%Y%m%d-%H%M%S'), self.level)))
+            image.save(os.path.join(self.snapshot_dir, '%s_%d%%.png' % (time.strftime('%Y%m%d-%H%M%S'), self.percent)))
             names = sorted(n for n in os.listdir(self.snapshot_dir) if n.endswith('.png'))
             for name in names[:-20]:
                 os.remove(os.path.join(self.snapshot_dir, name))
         except Exception:
             pass
+
+
+def parse_thresholds(text):
+    """'60, 40, 10' → [60, 40, 10]；看不懂的項目略過，全部無效時用預設值。"""
+    found = {int(n) for n in re.findall(r'\d+', text)}
+    return sorted((n for n in found if 1 <= n <= 99), reverse=True) or list(DEFAULT_THRESHOLDS)
 
 
 SUPPORTED = sys.platform == 'win32'
