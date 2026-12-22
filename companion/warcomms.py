@@ -20,6 +20,7 @@ import glob
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -38,7 +39,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.5.0'
+VERSION = '0.5.1'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -293,9 +294,30 @@ class GameBridge:
 
 # ---------------------------------------------------------------- 雲端連線
 
+def clean_server(text):
+    """整理使用者填的伺服器網址：補上 https://，去掉主機後面多餘的路徑（例如舊的網頁位址）。"""
+    text = text.strip()
+    if text and '://' not in text:
+        text = 'https://' + text
+    m = re.match(r'(https?://[^/\s]+)', text, re.I)
+    return m.group(1) if m else ''
+
+
+def connection_problem(server, room):
+    """房號或網址填錯時回傳說明文字，沒問題則回傳空字串。規則需和雲端一致。"""
+    if not clean_server(server):
+        return '伺服器網址不正確，應該像 https://warcomms.scc-cw.workers.dev'
+    if not room:
+        return '請填寫房號'
+    if not re.fullmatch(r'[A-Za-z0-9_-]{3,32}', room):
+        return '房號只能用英文、數字、- 和 _，長度 3～32 個字，不能有中文或空格'
+    return ''
+
+
 class Link:
     def __init__(self, server, room, key, name, slot):
-        base = server.rstrip('/')
+        server = clean_server(server)
+        base = server
         if base.startswith('https://'):
             base = 'wss://' + base[8:]
         elif base.startswith('http://'):
@@ -303,7 +325,6 @@ class Link:
         from urllib.parse import urlencode
         q = urlencode({'key': key, 'name': name, 'slot': slot or ''})
         self.url = '%s/ws/%s?%s' % (base, room.upper(), q)
-        self.http_base = server.rstrip('/')
         self.room, self.key = room.upper(), key
         self.slot, self.name = slot, name
         self.ws = None
@@ -342,11 +363,15 @@ class Link:
         events.put(('conn', False))
 
     def _on_error(self, ws, error):
-        if getattr(error, 'status_code', None) == 403:
+        code = getattr(error, 'status_code', None)
+        if code in (403, 404):
             self._stop = True   # 再試也不會成功
-            events.put(('status', '房間密碼錯誤，請結束 WarComms 後重新輸入'))
+            events.put(('conn_error', '房間密碼錯誤，請結束 WarComms 後重新輸入' if code == 403
+                        else '找不到房間，請結束 WarComms 後檢查房號與伺服器網址'))
+        elif code:
+            events.put(('conn_error', '雲端暫時無法使用（代碼 %s），稍後自動重試' % code))
         else:
-            events.put(('status', '連線錯誤：%s' % error))
+            events.put(('conn_error', '連不上雲端，請檢查網路，稍後自動重試'))
 
     def _on_message(self, ws, raw):
         try:
@@ -955,7 +980,7 @@ def setup_dialog(cfg):
     root.title('WarComms 夥伴程式 v' + VERSION)
     root.attributes('-topmost', True)
     fields = {}
-    rows = [('server', '伺服器網址'), ('room', '房號'), ('key', '房間密碼'),
+    rows = [('server', '伺服器網址'), ('room', '房號（3～32 個英文或數字）'), ('key', '房間密碼'),
             ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（DD1～7、CA1～7、BB1～7）'),
             ('game_dir', '遊戲資料夾（含 bin 的那層）')]
     for i, (k, label) in enumerate(rows):
@@ -967,17 +992,24 @@ def setup_dialog(cfg):
     auto = tk.BooleanVar(value=is_on(cfg['auto_report'].get('enabled', 'yes')))
     ttk.Checkbutton(root, text='變黃血或紅血時自動回報', variable=auto).grid(
         row=len(rows), column=1, sticky='w', padx=8, pady=4)
+    problem = tk.Label(root, text='', fg='#c62828', wraplength=520, justify='left')
     result = {}
 
     def ok():
+        text = connection_problem(fields['server'].get(), fields['room'].get().strip())
+        if text:
+            problem.config(text=text)
+            problem.grid(row=len(rows) + 1, column=0, columnspan=2, sticky='w', padx=8)
+            return
         cfg['auto_report']['enabled'] = 'yes' if auto.get() else 'no'
         for k, e in fields.items():
             c[k] = e.get().strip()
+        c['server'] = clean_server(c['server'])
         c['slot'] = c['slot'].upper()
         cfg['game']['game_dir'] = c.pop('game_dir', '')
         result['ok'] = True
         root.destroy()
-    ttk.Button(root, text='開始', command=ok).grid(row=len(rows) + 1, column=1, sticky='e', padx=8, pady=8)
+    ttk.Button(root, text='開始', command=ok).grid(row=len(rows) + 2, column=1, sticky='e', padx=8, pady=8)
     root.bind('<Return>', lambda e: ok())
     root.mainloop()
     return bool(result.get('ok'))
@@ -1021,6 +1053,7 @@ class App:
         self.members = 0
         self.connected = False
         self.notice = install_msg
+        self.conn_error = None
         self.console = console
         self.overlay = None
         self.mod_dir = mod_dir
@@ -1085,6 +1118,11 @@ class App:
                 break
             if kind == 'conn':
                 self.connected = data
+                if data and self.notice == self.conn_error:
+                    self.notice = ''   # 已恢復連線，不再顯示舊的錯誤
+            elif kind == 'conn_error':
+                self.notice = self.conn_error = data
+                self.log(data)
             elif kind == 'status':
                 self.notice = data
                 self.log(data)
@@ -1206,8 +1244,9 @@ def main():
         if not setup_dialog(cfg):
             return
         save_config(cfg)
-    if not cfg['connection'].get('server') or not cfg['connection'].get('room'):
-        print('請填寫伺服器網址與房號')
+    text = connection_problem(cfg['connection'].get('server', ''), cfg['connection'].get('room', ''))
+    if text:
+        print(text)
         return
     App(cfg, console=args.console).run()
 

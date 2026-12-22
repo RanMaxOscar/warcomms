@@ -76,7 +76,17 @@ def make_app(slot, sent):
     return app
 
 
+def test_connection_fields():
+    good = 'https://warcomms.scc-cw.workers.dev'
+    for server in (good, good + '/', good + '/panel', 'warcomms.scc-cw.workers.dev', ' %s ' % good):
+        assert wc.clean_server(server) == good, server
+    assert wc.connection_problem(good, 'CLAN01') == ''
+    for server, room in ((good, ''), (good, '窩窩屎'), (good, 'AB'), (good, 'CLAN 01'), ('', 'CLAN01')):
+        assert wc.connection_problem(server, room), (server, room)
+
+
 def main():
+    test_connection_fields()
     out = sys.argv[1] if len(sys.argv) > 1 else None
     if out:
         os.makedirs(out, exist_ok=True)
