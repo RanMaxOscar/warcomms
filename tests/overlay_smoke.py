@@ -1,0 +1,174 @@
+# -*- coding: utf-8 -*-
+"""疊加層檢查
+
+  - 點回報按鈕會送出回報，連點只算一次，而且遊戲視窗保持在前景（Windows）
+  - 按鈕以外的地方，滑鼠會穿透到後面的遊戲視窗（Windows）
+  - 所有人的回報（含自己的）都列在畫面上，新的在上面
+
+用法：python tests/overlay_smoke.py [截圖資料夾]
+Windows 用真的滑鼠點擊；Linux 需要 X 顯示，改用模擬事件（穿透與前景檢查會略過）。
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'companion'))
+import warcomms as wc  # noqa: E402
+
+# 假的遊戲視窗：另一個程序，全螢幕、深藍底，記錄自己被點了幾次
+FAKE_GAME = r'''
+import sys, tkinter as tk
+r = tk.Tk(); r.title('FAKE GAME')
+r.geometry('%dx%d+0+0' % (r.winfo_screenwidth(), r.winfo_screenheight())); r.overrideredirect(True)
+r.configure(bg='#1d3b53')
+r.bind('<Button-1>', lambda e: open(sys.argv[1], 'a').write('x'))
+r.after(300, r.focus_force); r.mainloop()
+'''
+
+
+GAME_COLOR = (0x1d, 0x3b, 0x53)
+
+
+def click(app, x, y):
+    if wc.IS_WIN:
+        import ctypes
+        ctypes.windll.user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.05)
+        ctypes.windll.user32.mouse_event(0x2, 0, 0, 0, 0)
+        ctypes.windll.user32.mouse_event(0x4, 0, 0, 0, 0)
+    else:
+        w = app.overlay.root.winfo_containing(int(x), int(y))
+        w.event_generate('<ButtonPress-1>')
+        w.event_generate('<ButtonRelease-1>')
+
+
+def foreground():
+    import ctypes
+    return ctypes.windll.user32.GetForegroundWindow() if wc.IS_WIN else None
+
+
+def spin(app, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        app.pump()
+        app.overlay.tick()
+        app.overlay.root.update()
+        time.sleep(0.01)
+
+
+def center(w):
+    return w.winfo_rootx() + w.winfo_width() // 2, w.winfo_rooty() + w.winfo_height() // 2
+
+
+def make_app(slot, sent):
+    cfg = wc.load_config()
+    cfg['connection'].update(room='TEST01', name='滄影', slot=slot)
+    cfg['game']['game_dir'] = ''
+    app = wc.App(cfg)
+    app.connected = True
+    app.link.send = lambda obj: sent.append(obj) or True
+    app.overlay = wc.Overlay(cfg)
+    app.overlay.show_hp = app.show_hp
+    app.overlay.add_buttons(app.reports, lambda t, k: app.on_hotkey('report', (t, k)))
+    return app
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else None
+    if out:
+        os.makedirs(out, exist_ok=True)
+
+    def shot(name):
+        if out:
+            from PIL import ImageGrab
+            ImageGrab.grab().save(os.path.join(out, name + '.png'))
+
+    tmp = tempfile.mkdtemp()
+    wc.CONFIG_PATH = os.path.join(tmp, 'config.ini')  # 不動使用者的設定檔
+    clicks_file = os.path.join(tmp, 'clicks')
+    open(clicks_file, 'w').close()
+    game = subprocess.Popen([sys.executable, '-c', FAKE_GAME, clicks_file])
+    try:
+        time.sleep(2)
+        sent = []
+        app = make_app('DD1', sent)
+        spin(app, 0.8)
+        panel = app.overlay.panel
+        if wc.IS_WIN:
+            click(app, app.overlay.sw * 0.7, app.overlay.sh * 0.5)
+            spin(app, 0.3)
+            assert os.path.getsize(clicks_file) == 1, '按鈕以外的地方應該穿透到遊戲'
+        assert (panel.win.winfo_rootx(), panel.win.winfo_rooty()) == panel.pos, '按鈕沒有放在設定的位置'
+        before = foreground()
+        x, y = center(panel.rows['需要支援'][1])
+        click(app, x, y)
+        click(app, x, y)
+        spin(app, 0.4)
+        assert [m['text'] for m in sent] == ['需要支援'], sent
+        assert foreground() == before, '點按鈕後遊戲失去焦點'
+        shot('buttons')
+        if wc.IS_WIN:
+            from PIL import ImageGrab
+            img = ImageGrab.grab().convert('RGB')
+            assert img.getpixel((int(app.overlay.sw * 0.7), int(app.overlay.sh * 0.5))) == GAME_COLOR, '疊加層沒有透明'
+            assert img.getpixel((panel.pos[0] + 1, panel.pos[1] + 1)) != GAME_COLOR, '按鈕沒有顯示'
+        spin(app, 1.2)
+        assert panel.rows['需要支援'][2].cget('text') == 'Ctrl+數字鍵3'
+
+        # 收合後只剩標題，快捷鍵回報的結果改顯示在標題
+        click(app, *center(panel.header))
+        spin(app, 0.3)
+        assert panel.collapsed and panel.win.winfo_height() < 60
+        app.on_hotkey('report', ('我已就位', 'status'))
+        spin(app, 0.2)
+        assert '已送出' in panel.header.cget('text')
+        shot('buttons_collapsed')
+        spin(app, 1.2)
+
+        # 調整位置模式：整塊可拖、不會誤送，位置會存檔
+        app.on_hotkey('layout', None)
+        spin(app, 0.3)
+        n = len(sent)
+        click(app, *center(panel.rows['需要支援'][1]))
+        spin(app, 0.2)
+        shot('buttons_layout')
+        assert len(sent) == n
+        app.on_hotkey('layout', None)
+        assert 'buttons_pos' in open(wc.CONFIG_PATH, encoding='utf-8').read()
+        # 隱藏再顯示（切出再切回遊戲）後仍不搶焦點
+        app.overlay.set_visible(False)
+        spin(app, 0.2)
+        app.overlay.set_visible(True)
+        spin(app, 0.3)
+        click(app, app.overlay.sw * 0.7, app.overlay.sh * 0.5)
+        spin(app, 0.2)
+        before = foreground()
+        click(app, *center(panel.header))
+        spin(app, 0.3)
+        assert not panel.collapsed and foreground() == before
+        app.overlay.root.destroy()
+
+        app = make_app('DD1', [])
+        app.on_message({'type': 'roster', 'members': [{}, {}, {}]})
+        for name, slot, grid, text, kind in [
+                ('小明', 'BB1', None, '我已就位', 'status'), ('滄影', 'DD1', 'D5', '前方發現 DD', 'enemy'),
+                ('阿海', 'CA2', None, '需要支援', 'help'), ('滄影', 'DD1', 'D6', '我被雷達了', 'danger')]:
+            app.on_message({'type': 'report', 'name': name, 'slot': slot, 'grid': grid, 'text': text, 'kind': kind})
+        spin(app, 0.8)
+        rows = app.overlay.report_rows
+        assert rows[-1][1].winfo_rooty() < rows[0][1].winfo_rooty(), '新的回報應該在最上面'
+        shot('reports')
+        app.on_hotkey('layout', None)
+        spin(app, 0.3)
+        shot('reports_layout')
+        app.overlay.root.destroy()
+        print('全部通過')
+    finally:
+        game.kill()
+
+
+if __name__ == '__main__':
+    main()
