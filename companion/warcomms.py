@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WarComms 夥伴程式（試行版 v0.1）
+WarComms 夥伴程式
 
 在每位成員的電腦上執行，負責：
-  - 連上雲端房間（Cloudflare Worker），收發指令與回報
+  - 連上雲端房間（Cloudflare Worker），收發狀態回報
   - 讀取遊戲內模組寫出的 position.json，回報時自動附上自己的格位
-  - 全域快捷鍵送出回報（不攔截遊戲、不讀遊戲記憶體）
-  - 透明置頂疊加層顯示指令（隊員）或回報清單（會長）
+  - 隊員：用全域快捷鍵，或直接點遊戲畫面上的按鈕送出回報（不攔截遊戲、不讀遊戲記憶體）
+  - 會長：回報清單直接顯示在遊戲畫面上
   - P0 驗證：寫出 inbox_test.txt，讓遊戲內模組測試能否讀外部檔
 
 需求：Windows 10/11、Python 3.9 以上、pip install websocket-client
@@ -35,7 +35,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.3.2'
+VERSION = '0.4.0'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -62,8 +62,6 @@ slot =
 game_dir = C:\Games\World_of_Warships
 
 [keys]
-; 回覆「收到」最新一則指令
-ack = ctrl+numpad0
 ; 關閉 WarComms
 quit = ctrl+alt+end
 ; 進入／離開「調整文字位置」模式
@@ -71,7 +69,8 @@ layout = ctrl+alt+home
 
 [reports]
 ; 格式：快捷鍵 = 回報內容 | 類型
-; 類型：danger（紅）、help（橘）、enemy（紫）、status（綠）、info（白）
+; 同時決定遊戲畫面上的回報按鈕：這裡有幾行就有幾顆按鈕，順序相同
+; 類型決定左側色條：danger（紅）、help（橘）、enemy（紫）、status（綠）、info（白）
 ; 可用按鍵：ctrl / alt / shift + numpad0-9、f1-f24、字母、數字、insert、home…
 ; 注意：避開遊戲本身用到的按鍵組合。
 ctrl+numpad1 = 我被雷達了 | danger
@@ -83,35 +82,25 @@ ctrl+numpad6 = 我血量低，準備撤 | help
 ctrl+numpad7 = 我已就位 | status
 ctrl+numpad8 = 敵方開煙 | enemy
 
-[commands]
-; 會長專用：在遊戲中按快捷鍵直接送出指令（身分選「會長」時才會啟用）
-; 格式：快捷鍵 = 對象 | 指令內容
-; 對象：ALL（全隊）、DD／CA／BB 或 驅逐／巡洋／戰艦（群組）、或位置名稱（如 BB1）；多個用逗號分隔
-ctrl+numpad1 = ALL | 推進
-ctrl+numpad2 = ALL | 撤退
-ctrl+numpad3 = ALL | 守住目前位置
-ctrl+numpad4 = DD | DD 前出開光
-ctrl+numpad5 = ALL | 集火最近的 BB
-ctrl+numpad6 = ALL | 集火最近的 DD
-ctrl+numpad7 = ALL | 散開，避免被集火
-ctrl+numpad8 = BB | BB 往前壓
-
 [overlay]
 ; 只在遊戲視窗位於前景時顯示疊加層（yes / no）
 only_when_game_focused = yes
 ; 遊戲關閉時自動結束 WarComms（yes / no）
 exit_with_game = yes
 status_font_size = 12
-; 指令顯示秒數、回報保留秒數
-command_seconds = 10
+; 回報在會長畫面上保留的秒數與字級
 report_seconds = 40
+report_font_size = 16
+; 隊員的回報按鈕：是否顯示（yes / no）、字級、不透明度（0.3~1）
+show_buttons = yes
+buttons_font_size = 12
+buttons_opacity = 0.8
 font = Microsoft JhengHei
-font_size = 26
-; 所有文字的顏色
+; 文字顏色
 color = #ffd54a
 ; 各區塊位置（0~1，相對螢幕寬高）；建議用「調整文字位置」模式直接拖曳
-command_pos = 0.5,0.16
 reports_pos = 0.78,0.30
+buttons_pos = 0.004,0.38
 status_pos = 0.004,0.004
 hp_pos = 0.004,0.30
 ; 友軍血量面板：commander（只有會長顯示）、all（所有人）、off（關閉）
@@ -145,7 +134,11 @@ def load_config():
         with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
             f.write(DEFAULT_CONFIG)
     cfg.read(CONFIG_PATH, encoding='utf-8')
-    # 舊版設定檔缺少的區段，用內建預設補上（例如新加入的 [commands]）
+    # 指揮指令功能已移除，清掉舊版設定檔留下的項目
+    cfg.remove_section('commands')
+    if cfg.has_section('keys'):
+        cfg.remove_option('keys', 'ack')
+    # 舊版設定檔缺少的區段，用內建預設補上
     defaults = configparser.ConfigParser(interpolation=None)
     defaults.optionxform = str
     defaults.read_string(DEFAULT_CONFIG)
@@ -236,39 +229,6 @@ def find_mod_dir(game_dir):
     return d if os.path.isdir(d) else None
 
 
-# ---------------------------------------------------------------- 遊戲錄影資訊（不需模組）
-
-SHIP_CLASS_LETTER = {'D': 'Destroyer', 'C': 'Cruiser', 'B': 'Battleship', 'A': 'AirCarrier', 'S': 'Submarine'}
-
-
-def parse_vehicle_code(code):
-    """'PJSD012-Shimakaze-1943' → ('Shimakaze', 'Destroyer')。"""
-    parts = (code or '').split('-')
-    if len(parts) < 2 or len(parts[0]) < 4:
-        return None, None
-    name = parts[1].replace('_', ' ')
-    return name, SHIP_CLASS_LETTER.get(parts[0][3].upper())
-
-
-def read_arena_ship(game_dir):
-    """讀遊戲開戰時寫在 replays 資料夾的 tempArenaInfo.json，取得「自己」的船名與艦種。
-    這是遊戲為了錄影本來就會寫出的檔案；只取自己的船，不讀其他玩家。"""
-    if not game_dir:
-        return None
-    path = os.path.join(game_dir, 'replays', 'tempArenaInfo.json')
-    try:
-        if time.time() - os.path.getmtime(path) > 40 * 60:
-            return None
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            info = json.load(f)
-    except (OSError, ValueError):
-        return None
-    name, cls = parse_vehicle_code(info.get('playerVehicle'))
-    if not name:
-        return None
-    return {'ship': name, 'shipType': cls, 'map': info.get('mapDisplayName')}
-
-
 class GameBridge:
     """與遊戲內模組透過檔案交換資料。"""
 
@@ -353,7 +313,6 @@ class Link:
     def _on_open(self, ws):
         self.connected = True
         events.put(('conn', True))
-        events.put(('reconnected', None))
         if self.role == 'member' and self.slot:
             self.send({'type': 'claim', 'slot': self.slot, 'name': self.name})
 
@@ -377,36 +336,6 @@ class Link:
         except Exception:
             pass
         return False
-
-
-# ---------------------------------------------------------------- 指令對象
-
-GROUP_ALIASES = {
-    'DD': 'DD', '驅逐': 'DD', '驅': 'DD',
-    'CA': 'CA', 'CL': 'CA', '巡洋': 'CA', '巡': 'CA',
-    'BB': 'BB', '戰艦': 'BB', '戰': 'BB',
-}
-
-
-def parse_targets(text):
-    """'ALL'／'全隊' → ['ALL']；'DD'／'驅逐' → ['GROUP:DD']；其他視為位置名稱。可用逗號分隔多個。"""
-    out = []
-    for t in text.replace('，', ',').split(','):
-        t = t.strip().upper()
-        if not t:
-            continue
-        if t in ('ALL', '全隊', '全體'):
-            out.append('ALL')
-        elif t in GROUP_ALIASES:
-            out.append('GROUP:' + GROUP_ALIASES[t])
-        else:
-            out.append(t)
-    return out or ['ALL']
-
-
-def target_label(targets):
-    return '、'.join('全隊' if x == 'ALL' else ('全體 ' + x[6:] if x.startswith('GROUP:') else x)
-                    for x in targets)
 
 
 # ---------------------------------------------------------------- 全域快捷鍵（Windows）
@@ -555,6 +484,196 @@ class GameWatcher:
 
 # ---------------------------------------------------------------- 疊加層
 
+KIND_COLORS = {'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
+
+
+def kind_color(kind):
+    return KIND_COLORS.get(kind, '#e6edf3')
+
+
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x20, 0x80, 0x80000, 0x08000000
+
+
+def window_handle(win):
+    """tkinter 視窗的最外層 HWND（Windows）。"""
+    import ctypes
+    from ctypes import wintypes
+    get_parent = ctypes.windll.user32.GetParent
+    get_parent.argtypes, get_parent.restype = [wintypes.HWND], wintypes.HWND
+    return get_parent(win.winfo_id()) or win.winfo_id()
+
+
+def change_exstyle(win, add=0, remove=0):
+    if not IS_WIN:
+        return
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    hwnd = window_handle(win)
+    style = u32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    u32.SetWindowLongW(hwnd, GWL_EXSTYLE, (style | add) & ~remove)
+
+
+class ReportPanel:
+    """遊戲畫面上的回報按鈕（隊員）。
+
+    獨立的小視窗：疊加層本身會讓滑鼠穿透，只有這塊能點。
+    設定為不取得焦點，所以點按鈕時遊戲仍在前景。戰鬥中按住 Ctrl 叫出游標即可點選。"""
+    BG = '#101418'
+    ROW = '#1a2129'
+    HOVER = '#2c3a4a'
+    REPEAT_GUARD = 0.8   # 同一顆按鈕在這段時間內的連點只算一次
+
+    def __init__(self, overlay, reports, on_report):
+        """reports: list of (快捷鍵, 內容, 類型)；on_report(text, kind)。"""
+        tk = overlay.tk
+        self.overlay, self.on_report = overlay, on_report
+        ov = overlay.cfg['overlay']
+        size = int(ov.get('buttons_font_size', '12'))
+        self.color = overlay.color
+        self.win = tk.Toplevel(overlay.root)
+        self.win.withdraw()  # 排好位置才顯示，避免先閃在左上角
+        self.win.title('WarComms 回報')
+        self.win.overrideredirect(True)
+        self.win.attributes('-topmost', True)
+        self.win.attributes('-alpha', min(max(float(ov.get('buttons_opacity', '0.8')), 0.3), 1.0))
+        self.win.configure(bg=self.BG)
+        self.collapsed = ov.get('buttons_collapsed', 'no') == 'yes'
+        self.rows = {}        # 內容 → (列, 內容標籤)
+        self._last_click = {}
+        self._drag = None
+
+        self.header = tk.Label(self.win, fg=self.color, bg=self.BG, anchor='w', padx=8, pady=3,
+                               font=(overlay.font, size, 'bold'))
+        self.header.pack(fill='x')
+        self.body = tk.Frame(self.win, bg=self.BG)
+        for hk, text, kind in reports:
+            row = tk.Frame(self.body, bg=self.ROW)
+            row.pack(fill='x', padx=3, pady=(0, 3))
+            tk.Frame(row, bg=kind_color(kind), width=4).pack(side='left', fill='y')
+            label = tk.Label(row, text=text, fg=self.color, bg=self.ROW, anchor='w', padx=8, pady=4,
+                             font=(overlay.font, size, 'bold'))
+            label.pack(side='left', fill='x', expand=True)
+            hint = tk.Label(row, text=short_hotkey(hk), fg='#8b98a5', bg=self.ROW, padx=6,
+                            font=(overlay.font, max(size - 3, 8)))
+            hint.pack(side='right')
+            self.rows[text] = (row, label, hint)
+            for w in (row, label, hint):
+                w.bind('<ButtonRelease-1>', lambda e, t=text, k=kind: self._click(t, k))
+                w.bind('<Enter>', lambda e, t=text: self._paint(t, self.HOVER))
+                w.bind('<Leave>', lambda e, t=text: self._paint(t, self.ROW))
+        self.header.bind('<ButtonRelease-1>', self._toggle)
+        # 綁在視窗上，底下所有元件都會收到，調整位置時整塊都能拖
+        self.win.bind('<ButtonPress-1>', self._press)
+        self.win.bind('<B1-Motion>', self._motion)
+        self._refresh()
+        x, y = overlay._parse_pos(ov.get('buttons_pos', '0.004,0.38'))
+        self._place(x * overlay.sw, y * overlay.sh)
+        self.win.deiconify()
+        self.win.lift()  # 要在全螢幕的疊加層之上才點得到
+        self.win.after(200, lambda: change_exstyle(self.win, add=WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW))
+
+    def _place(self, x, y):
+        """放到指定位置，並保證整塊都在螢幕內。"""
+        self.win.update_idletasks()
+        w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+        x = min(max(int(x), 0), max(self.overlay.sw - w, 0))
+        y = min(max(int(y), 0), max(self.overlay.sh - h, 0))
+        self.win.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        self.pos = (x, y)
+
+    def _refresh(self):
+        if self.overlay.layout_mode:
+            title = '拖曳調整按鈕位置'
+        else:
+            title = '回報 ▸' if self.collapsed else '回報 ▾'
+        self.header.config(text=title)
+        if self.collapsed and not self.overlay.layout_mode:
+            self.body.pack_forget()
+        else:
+            self.body.pack(fill='x')
+
+    def _toggle(self, event=None):
+        if self.overlay.layout_mode:
+            return
+        self.collapsed = not self.collapsed
+        self.overlay.cfg['overlay']['buttons_collapsed'] = 'yes' if self.collapsed else 'no'
+        save_config(self.overlay.cfg)
+        self._refresh()
+        self._place(*self.pos)
+
+    def _click(self, text, kind):
+        if self.overlay.layout_mode:
+            return
+        now = time.time()
+        if now - self._last_click.get(text, 0) < self.REPEAT_GUARD:
+            return
+        self._last_click[text] = now
+        self.on_report(text, kind)
+
+    def _paint(self, text, color):
+        for w in self.rows[text]:
+            w.config(bg=color)
+
+    def flash(self, text, ok):
+        """送出後在該按鈕（收合時在標題）短暫顯示結果；快捷鍵回報也會顯示。"""
+        note, color = ('✓ 已送出', '#4ade80') if ok else ('✕ 未送出', '#ff6b6b')
+        if self.collapsed or text not in self.rows:
+            self.header.config(text='%s　%s' % (note, text), fg=color)
+            self._place(*self.pos)
+            self.header.after(1200, self._end_header_flash)
+        else:
+            hint = self.rows[text][2]
+            if not hasattr(hint, 'original'):
+                hint.original = (hint.cget('text'), hint.cget('fg'))
+            hint.config(text=note, fg=color)
+            hint.after(1200, lambda: hint.config(text=hint.original[0], fg=hint.original[1]))
+
+    def _end_header_flash(self):
+        self.header.config(fg=self.color)
+        self._refresh()
+        self._place(*self.pos)
+
+    def _press(self, e):
+        self._drag = (e.x_root - self.pos[0], e.y_root - self.pos[1]) if self.overlay.layout_mode else None
+
+    def _motion(self, e):
+        if self._drag:
+            self._place(e.x_root - self._drag[0], e.y_root - self._drag[1])
+
+    def set_layout_mode(self, on):
+        self._refresh()
+        self._place(*self.pos)
+        self._drag = None
+        if on:
+            self.win.lift()
+        else:
+            self.overlay.cfg['overlay']['buttons_pos'] = '%.4f,%.4f' % (
+                self.pos[0] / self.overlay.sw, self.pos[1] / self.overlay.sh)
+
+    def set_visible(self, visible):
+        if visible:
+            self.win.deiconify()
+            self.win.attributes('-topmost', True)
+            self.win.lift()
+            # 重新顯示時 tkinter 可能重設視窗樣式
+            change_exstyle(self.win, add=WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        else:
+            self.win.withdraw()
+
+
+def short_hotkey(text):
+    """'ctrl+numpad1' → 'Ctrl+數字鍵1'。"""
+    names = {'ctrl': 'Ctrl', 'control': 'Ctrl', 'alt': 'Alt', 'shift': 'Shift', 'win': 'Win'}
+    out = []
+    for part in text.lower().replace(' ', '').split('+'):
+        out.append(names.get(part) or ('數字鍵' + part[6:] if part.startswith('numpad') else part.upper()))
+    return '+'.join(out)
+
+
 class Overlay:
     TRANSPARENT = '#010203'
     BOX = '#101418'
@@ -565,11 +684,10 @@ class Overlay:
         self.cfg = cfg
         self.role = role
         ov = cfg['overlay']
-        self.cmd_seconds = float(ov.get('command_seconds', '10'))
         self.report_seconds = float(ov.get('report_seconds', '40'))
         self.color = ov.get('color', '#ffd54a')        # 所有文字統一顏色
         self.font = ov.get('font', 'Microsoft JhengHei')
-        font_size = int(ov.get('font_size', '26'))
+        self.report_font_size = int(ov.get('report_font_size', '16'))
         self.root = tk.Tk()
         self.root.title('WarComms')
         self.root.overrideredirect(True)
@@ -583,16 +701,11 @@ class Overlay:
         else:
             self.root.attributes('-alpha', 0.85)
         self.layout_mode = False
+        self.show_hp = False
         self._visible = True
 
-        # 指令（畫面中上方，無底色）
-        self.cmd_frame = tk.Frame(self.root, bg=bg)
-        self.cmd_label = tk.Label(self.cmd_frame, text='', fg=self.color, bg=bg,
-                                  font=(self.font, font_size, 'bold'))
-        self.cmd_label.pack()
-        self.cmd_sub = tk.Label(self.cmd_frame, text='', fg=self.color, bg=bg, font=(self.font, 12, 'bold'))
-        self.cmd_sub.pack()
-
+        # 隊員的回報按鈕（由 add_buttons 建立）
+        self.panel = None
         # 回報清單（會長）
         self.report_frame = tk.Frame(self.root, bg=bg)
         self.report_rows = []
@@ -606,9 +719,9 @@ class Overlay:
                                font=(self.font, int(ov.get('status_font_size', '12'))),
                                justify='left', anchor='w')
 
+        self._drag_handlers = {}
         # 各區塊位置：錨點的相對座標（可拖曳，存回 config.ini）
         self.items = {
-            'command_pos': (self.cmd_frame, 'n', ov.get('command_pos', '0.5,0.16')),
             'reports_pos': (self.report_frame, 'nw', ov.get('reports_pos', '0.78,0.30')),
             'status_pos': (self.status, 'nw', ov.get('status_pos', '0.004,0.004')),
             'hp_pos': (self.hp_label, 'nw', ov.get('hp_pos', '0.004,0.30')),
@@ -620,14 +733,13 @@ class Overlay:
 
         # 調整模式的控制列
         self.bar = tk.Frame(self.root, bg=self.BOX)
-        tk.Label(self.bar, text='拖曳黃色文字區塊來調整位置', fg=self.color, bg=self.BOX,
+        tk.Label(self.bar, text='拖曳畫面上的區塊來調整位置', fg=self.color, bg=self.BOX,
                  font=(self.font, 12)).pack(side='left', padx=10, pady=6)
         tk.Button(self.bar, text='完成', command=self.toggle_layout, font=(self.font, 11)).pack(side='left', padx=4)
         tk.Button(self.bar, text='結束 WarComms', command=self.request_quit,
                   font=(self.font, 11)).pack(side='left', padx=4)
         self.quit_requested = False
 
-        self.cmd_until = 0
         if IS_WIN:
             self.root.after(200, lambda: self._set_click_through(True))
 
@@ -639,21 +751,14 @@ class Overlay:
         except ValueError:
             return 0.5, 0.5
 
-    # ---- 滑鼠穿透 ----
-    def _hwnd(self):
-        import ctypes
-        return ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+    def add_buttons(self, reports, on_report):
+        self.panel = ReportPanel(self, reports, on_report)
 
+    # ---- 滑鼠穿透 ----
     def _set_click_through(self, on):
         """on=True：滑鼠點擊穿透疊加層，不影響遊戲；調整位置時關閉。"""
-        if not IS_WIN:
-            return
-        import ctypes
-        hwnd = self._hwnd()
-        GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = -20, 0x80000, 0x20, 0x80
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED | WS_EX_TOOLWINDOW
-        style = (style | WS_EX_TRANSPARENT) if on else (style & ~WS_EX_TRANSPARENT)
-        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        change_exstyle(self.root, add=WS_EX_LAYERED | WS_EX_TOOLWINDOW | (WS_EX_TRANSPARENT if on else 0),
+                       remove=0 if on else WS_EX_TRANSPARENT)
 
     # ---- 拖曳 ----
     def _bind_drag(self, widget, key):
@@ -673,42 +778,39 @@ class Overlay:
             y = min(max((e.y_root - dy) / self.sh, 0.0), 1.0)
             w.place_configure(relx=x, rely=y)
 
+        self._drag_handlers[key] = (press, motion)
         for w in [widget] + list(widget.winfo_children()):
-            w.bind('<ButtonPress-1>', press, add='+')
-            w.bind('<B1-Motion>', motion, add='+')
-
-    def _rebind_children(self):
-        self._bind_drag(self.report_frame, 'reports_pos')
-        self._bind_drag(self.cmd_frame, 'command_pos')
+            w.bind('<ButtonPress-1>', press)
+            w.bind('<B1-Motion>', motion)
 
     def toggle_layout(self):
         self.layout_mode = not self.layout_mode
         if self.layout_mode:
             self.set_visible(True, force=True)
-            self._saved_cmd = (self.cmd_label.cget('text'), self.cmd_sub.cget('text'))
-            self.cmd_label.config(text=self.cmd_label.cget('text') or '（指令顯示位置）', bg=self.BOX)
-            self.cmd_sub.config(text=self.cmd_sub.cget('text') or '會長 → 你的位置', bg=self.BOX)
-            self.cmd_frame.config(bg=self.BOX)
-            self.report_hint = self.tk.Label(self.report_frame, text='（回報清單位置）', fg=self.color,
-                                             bg=self.BOX, font=(self.font, 14, 'bold'), padx=6)
-            self.report_hint.pack(anchor='w')
-            self.report_frame.config(bg=self.BOX)
+            if self.role == 'commander':  # 隊員不會看到這兩塊，不用調整
+                self.report_hint = self.tk.Label(self.report_frame, text='（回報清單位置）', fg=self.color,
+                                                 bg=self.BOX, font=(self.font, 14, 'bold'), padx=6)
+                self.report_hint.pack(anchor='w')
+                self.report_frame.config(bg=self.BOX)
+                self._bind_drag(self.report_frame, 'reports_pos')
             self._saved_hp = self.hp_label.cget('text')
-            self.hp_label.config(text=self._saved_hp or '（血量面板位置）\n85%  隊友A\n40%  隊友B', bg=self.BOX)
-            self._rebind_children()
+            if self.show_hp:
+                self.hp_label.config(text=self._saved_hp or '（血量面板位置）\n85%  隊友A\n40%  隊友B', bg=self.BOX)
             self.bar.place(relx=0.5, rely=0.5, anchor='center')
             self._set_click_through(False)
+            if self.panel:
+                self.panel.set_layout_mode(True)
         else:
             self.bar.place_forget()
             if self.report_hint:
                 self.report_hint.destroy()
                 self.report_hint = None
             t = self.TRANSPARENT
-            for w in (self.cmd_frame, self.cmd_label, self.cmd_sub, self.report_frame, self.hp_label):
+            for w in (self.report_frame, self.hp_label):
                 w.config(bg=t)
             self.hp_label.config(text=self._saved_hp)
-            self.cmd_label.config(text=self._saved_cmd[0])
-            self.cmd_sub.config(text=self._saved_cmd[1])
+            if self.panel:
+                self.panel.set_layout_mode(False)
             for key, (w, _, _) in self.items.items():
                 info = w.place_info()
                 self.cfg['overlay'][key] = '%.4f,%.4f' % (float(info['relx']), float(info['rely']))
@@ -719,11 +821,6 @@ class Overlay:
         self.quit_requested = True
 
     # ---- 內容 ----
-    def show_command(self, text, sub):
-        self.cmd_label.config(text=text)
-        self.cmd_sub.config(text=sub)
-        self.cmd_until = time.time() + self.cmd_seconds
-
     def set_visible(self, visible, force=False):
         if self.layout_mode and not force:
             return
@@ -734,16 +831,34 @@ class Overlay:
                 self.root.attributes('-topmost', True)
             else:
                 self.root.withdraw()
+            if self.panel:
+                self.panel.set_visible(visible)
 
-    def add_report(self, text, color=None):
-        lbl = self.tk.Label(self.report_frame, text=text, fg=self.color,
-                            bg=self.BOX if self.layout_mode else self.TRANSPARENT,
-                            font=(self.font, 14, 'bold'), anchor='w', justify='left')
-        lbl.pack(anchor='w')
-        self._bind_drag(self.report_frame, 'reports_pos')
-        self.report_rows.append((time.time(), lbl))
+    def add_report(self, meta, text, kind):
+        """回報卡：左側類型色條、小字時間與位置、大字內容；新的在最上面，不加底色。"""
+        bg = self.TRANSPARENT
+        row = self.tk.Frame(self.report_frame, bg=bg)
+        self.tk.Frame(row, bg=kind_color(kind), width=5).pack(side='left', fill='y')
+        labels = [
+            self.tk.Label(row, text=meta, fg=self.color, bg=bg, anchor='w', padx=8, pady=0,
+                          font=(self.font, max(self.report_font_size - 5, 9), 'bold')),
+            self.tk.Label(row, text=text, fg=self.color, bg=bg, anchor='w', padx=8, pady=0, justify='left',
+                          wraplength=int(self.sw * 0.3), font=(self.font, self.report_font_size, 'bold')),
+        ]
+        for lbl in labels:
+            lbl.pack(anchor='w', fill='x')
+        first = self.report_rows[-1][1] if self.report_rows else None
+        row.pack(anchor='w', fill='x', pady=(0, 6), **({'before': first} if first else {}))
+        self._drag_children(row)
+        self.report_rows.append((time.time(), row, labels))
         while len(self.report_rows) > 8:
             self.report_rows.pop(0)[1].destroy()
+
+    def _drag_children(self, row):
+        """調整位置時，按在回報卡上也能拖動整個清單。"""
+        for w in [row] + list(row.winfo_children()):
+            w.bind('<ButtonPress-1>', self._drag_handlers['reports_pos'][0])
+            w.bind('<B1-Motion>', self._drag_handlers['reports_pos'][1])
 
     def set_status(self, text):
         self.status.config(text=text)
@@ -754,16 +869,16 @@ class Overlay:
 
     def tick(self):
         now = time.time()
-        if self.cmd_until and now > self.cmd_until and not self.layout_mode:
-            self.cmd_label.config(text='')
-            self.cmd_sub.config(text='')
-            self.cmd_until = 0
         keep = []
-        for t, lbl in self.report_rows:
-            if now - t > self.report_seconds:
-                lbl.destroy()
-            else:
-                keep.append((t, lbl))
+        for t, row, labels in self.report_rows:
+            age = now - t
+            if age > self.report_seconds:
+                row.destroy()
+                continue
+            if age > self.report_seconds * 0.7:  # 快消失前先變暗，會長一眼分得出新舊
+                for lbl in labels:
+                    lbl.config(fg='#8f7a35')
+            keep.append((t, row, labels))
         self.report_rows = keep
 
 
@@ -785,11 +900,13 @@ def start_tray(on_layout, on_quit):
     return icon
 
 
-def beep(kind='cmd'):
+def beep(kind='info'):
     if IS_WIN:
         try:
             import winsound
-            winsound.Beep(1000 if kind == 'cmd' else 700, 120)
+            # Beep 會卡住呼叫端，放到背景執行緒避免連續回報時畫面停頓
+            freq = 880 if kind in ('danger', 'help') else 660
+            threading.Thread(target=winsound.Beep, args=(freq, 120), daemon=True).start()
         except Exception:
             pass
     else:
@@ -858,14 +975,7 @@ class App:
             for hk, val in cfg['reports'].items():
                 text, _, kind = val.partition('|')
                 self.reports.append((hk, text.strip(), (kind.strip() or 'info')))
-        self.commands = []  # 會長快捷鍵：(hotkey, [targets], text)
-        if cfg.has_section('commands'):
-            for hk, val in cfg['commands'].items():
-                target, _, text = val.partition('|')
-                if text.strip():
-                    self.commands.append((hk, parse_targets(target), text.strip()))
         keys = cfg['keys'] if cfg.has_section('keys') else {}
-        self.ack_key = keys.get('ack', 'ctrl+numpad0')
         self.quit_key = keys.get('quit', 'ctrl+alt+end')
         self.layout_key = keys.get('layout', 'ctrl+alt+home')
         ov = cfg['overlay'] if cfg.has_section('overlay') else {}
@@ -875,7 +985,8 @@ class App:
         self.show_hp = hp_mode in ('all', 'yes', 'on') or (hp_mode == 'commander' and self.role == 'commander')
         self.watcher = GameWatcher()
         self._next_watch = 0
-        self.last_cmd = None
+        self.show_buttons = ov.get('show_buttons', 'yes').lower() in ('1', 'yes', 'true', 'on')
+        self.members = 0
         self.connected = False
         self.notice = install_msg
         self.console = console
@@ -885,12 +996,9 @@ class App:
     def run(self):
         self.bridge.write_inbox_test()
         self.link.start()
-        bindings = [(self.ack_key, ('ack', None)), (self.quit_key, ('quit', None)),
-                    (self.layout_key, ('layout', None))]
+        bindings = [(self.quit_key, ('quit', None)), (self.layout_key, ('layout', None))]
         if self.role == 'member':
             bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
-        else:
-            bindings += [(hk, ('command', (targets, text))) for hk, targets, text in self.commands]
         start_hotkeys(bindings)
         if self.console:
             threading.Thread(target=self._console_input, daemon=True).start()
@@ -899,6 +1007,9 @@ class App:
                 time.sleep(0.1)
         else:
             self.overlay = Overlay(self.cfg, self.role)
+            self.overlay.show_hp = self.show_hp
+            if self.role == 'member' and self.show_buttons and self.reports:
+                self.overlay.add_buttons(self.reports, lambda text, kind: self.on_hotkey('report', (text, kind)))
             self.tray = start_tray(lambda: events.put(('hotkey', ('layout', None))),
                                    lambda: events.put(('hotkey', ('quit', None))))
             self._loop_tk()
@@ -921,12 +1032,10 @@ class App:
         self.overlay.root.after(100, self._loop_tk)
 
     def _console_input(self):
-        print('主控台模式：輸入回報編號（1..%d）送出回報，輸入 a 回覆收到。' % len(self.reports))
+        print('主控台模式：輸入回報編號（1..%d）送出回報。' % len(self.reports))
         for line in sys.stdin:
             line = line.strip()
-            if line == 'a':
-                events.put(('hotkey', ('ack', None)))
-            elif line.isdigit() and 1 <= int(line) <= len(self.reports):
+            if line.isdigit() and 1 <= int(line) <= len(self.reports):
                 _, text, kind = self.reports[int(line) - 1]
                 events.put(('hotkey', ('report', (text, kind))))
 
@@ -939,8 +1048,6 @@ class App:
                 break
             if kind == 'conn':
                 self.connected = data
-            elif kind == 'reconnected':
-                self._sent_ship = None
             elif kind == 'status':
                 self.notice = data
                 self.log(data)
@@ -952,26 +1059,13 @@ class App:
 
     def on_message(self, m):
         t = m.get('type')
-        if t == 'cmd':
-            self.last_cmd = m
-            # 直接指定自己位置的指令顯示「我」，群組與全隊照原樣顯示
-            target = '、'.join('全隊' if x == 'ALL' else ('全體 ' + x[6:] if x.startswith('GROUP:') else (
-                '我' if self.slot and x == self.slot else x)) for x in m.get('to', []))
-            sub = '%s → %s　（%s 回覆收到）' % (m.get('from', '會長'), target, self.ack_key)
-            self.ui_command(m.get('text', ''), sub)
-            beep('cmd')
-        elif t == 'report':
-            grid = (' ' + m['grid']) if m.get('grid') else ''
+        if t == 'report':
             who = '%s（%s）' % (m.get('name') or '?', m.get('slot') or '?')
-            text = '%s%s　%s' % (who, grid, m.get('text', ''))
-            color = {'danger': '#ff6b6b', 'help': '#ffb020', 'enemy': '#c084fc',
-                     'status': '#4ade80'}.get(m.get('kind'), '#e6edf3')
-            self.ui_report(text, color)
-            beep('report')
-        elif t == 'cmd_sent':
-            self.ui_report('已送出 → %s' % m.get('text', ''), '#60a5fa')
-        elif t == 'ack':
-            self.ui_report('%s 收到' % (m.get('name') or m.get('slot') or '?'), '#4ade80')
+            meta = time.strftime('%H:%M:%S') + (('　' + m['grid']) if m.get('grid') else '')
+            self.ui_report(meta, '%s　%s' % (who, m.get('text', '')), m.get('kind'))
+            beep(m.get('kind'))
+        elif t == 'roster':
+            self.members = len(m.get('members') or [])
         elif t == 'claimed':
             self.notice = '已認領位置 %s' % m.get('slot')
         elif t == 'error':
@@ -989,57 +1083,24 @@ class App:
                     self.overlay.root.destroy()
             finally:
                 os._exit(0)
-        if action == 'command':
-            targets, text = arg
-            ok = self.link.send({'type': 'cmd', 'id': '%x' % int(time.time() * 1000), 'text': text, 'to': targets})
-            self.notice = ('已送出：%s → %s' % (text, target_label(targets))) if ok else '尚未連線，指令未送出'
-            return
         if action == 'layout':
             if self.overlay:
                 self.overlay.toggle_layout()
             return
-        if action == 'ack':
-            if self.role == 'member' and self.last_cmd:
-                self.link.send({'type': 'ack', 'cmdId': self.last_cmd.get('id')})
-                self.notice = '已回覆收到'
-        elif action == 'report':
+        if action == 'report':
             text, kind = arg
             grid = self.bridge.position()
             ok = self.link.send({'type': 'report', 'text': text, 'kind': kind, 'grid': grid})
             self.notice = ('已回報：%s%s' % (text, ('（' + grid + '）') if grid else '')) if ok else '尚未連線，回報未送出'
+            if self.overlay and self.overlay.panel:
+                self.overlay.panel.flash(text, ok)
             self.log(self.notice)
 
     # ---- 顯示 ----
-    def ui_command(self, text, sub):
-        if self.overlay:
-            self.overlay.show_command(text, sub)
-        self.log('【指令】%s　%s' % (text, sub))
-
-    def ui_report(self, text, color):
+    def ui_report(self, meta, text, kind):
         if self.overlay and self.role == 'commander':
-            self.overlay.add_report(text, color)
-        self.log('【回報】' + text)
-
-    def sync_ship(self):
-        """把遊戲內模組讀到的自己船名與艦種告訴雲端，會長面板就能顯示「船名（暱稱）」。"""
-        if self.role != 'member' or not self.connected:
-            return
-        now = time.time()
-        if now < getattr(self, '_next_ship', 0):
-            return
-        self._next_ship = now + 1.0
-        me = next((a for a in (self.bridge.team() or []) if a.get('self')), None)
-        arena = read_arena_ship(self.game_dir)  # 若玩家自己有開遊戲錄影，順便讀船名
-        if me and me.get('ship'):
-            cur = (me.get('ship'), me.get('shipType'))
-        elif arena:
-            cur = (arena['ship'], arena['shipType'])   # 不需模組：從遊戲錄影資訊讀取
-        else:
-            return
-        if cur != getattr(self, '_sent_ship', None):
-            if self.link.send({'type': 'ship', 'ship': cur[0], 'shipType': cur[1]}):
-                self._sent_ship = cur
-                self.ship = cur[0]
+            self.overlay.add_report(meta, text, kind)
+        self.log('【回報】%s　%s' % (meta, text))
 
     def refresh_hp(self):
         if not self.overlay:
@@ -1067,26 +1128,20 @@ class App:
         self.overlay.set_hp('\n'.join(lines))
 
     def refresh_status(self):
-        probe = self.bridge.probe() or {}
         grid = self.bridge.position()
         parts = ['WarComms v' + VERSION,
                  '● 已連線' if self.connected else '○ 未連線',
-                 '身分：' + ('會長' if self.role == 'commander' else '隊員 ' + (self.slot or '未選位置')),
-                 '格位：' + (grid or '—')]
-        if not self.mod_dir:
-            parts.append('找不到遊戲內模組資料夾（請檢查 game_dir）')
-        if not self.mod_dir:
-            pass
-        elif not probe:
-            parts.append('遊戲內模組：未載入')
-        else:
-            parts.append('遊戲內模組：已載入')
+                 '會長（%d 位隊員在線）' % self.members if self.role == 'commander'
+                 else '隊員 ' + (self.slot or '未選位置')]
+        if grid:
+            parts.append('格位：' + grid)
+        if not self.mod_dir and not self.notice:
+            parts.append('找不到遊戲資料夾（請檢查 game_dir）')
         if self.notice:
             parts.append(self.notice)
         text = '　'.join(parts)
         if self.overlay:
             self.overlay.set_status(text)
-        self.sync_ship()
         self.refresh_hp()
 
     def log(self, text):
@@ -1100,7 +1155,7 @@ def main():
     ap.add_argument('--no-dialog', action='store_true', help='略過啟動對話框，直接用 config.ini')
     args = ap.parse_args()
     cfg = load_config()
-    for sec in ('connection', 'game', 'keys', 'reports', 'commands', 'overlay'):
+    for sec in ('connection', 'game', 'keys', 'reports', 'overlay'):
         if not cfg.has_section(sec):
             cfg.add_section(sec)
     if not args.no_dialog and not args.console:

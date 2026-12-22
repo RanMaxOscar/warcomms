@@ -1,29 +1,14 @@
-// WarComms 雲端轉送（Cloudflare Worker + Durable Object）試行版 v0.1
+// WarComms 雲端轉送（Cloudflare Worker + Durable Object）
 //
 // 每個「房間」是一個 Durable Object，負責：
-//   - 記錄位置清單（DD1、BB1…）與誰認領了哪個位置
-//   - 指令：會長 → 指定位置／群組／全隊的隊員
-//   - 回報、收到確認：隊員 → 只送給會長
-// 不保存任何戰況歷史。房間設定（位置清單、密碼）會保留。
+//   - 記錄誰認領了哪個位置（DD1、BB1…）
+//   - 回報：隊員 → 只送給會長
+// 不保存任何戰況歷史。只保留房間密碼。
 //
 // 連線：wss://<你的網址>/ws/<房號>?role=commander|member&key=<房間密碼>&name=<暱稱>&slot=<位置>
 // 網頁面板：https://<你的網址>/
 
 import PANEL_HTML from './panel.html';
-
-// DD、CA/CL、BB 各 7 個位置（公會戰不使用 CV、SS）
-const DEFAULT_SLOTS = ['DD', 'CA', 'BB'].flatMap((c) => [1, 2, 3, 4, 5, 6, 7].map((n) => c + n));
-const OLD_DEFAULT = 'DD1,DD2,CA1,CA2,BB1,BB2,CV1';
-
-// 群組：位置名稱以這些字開頭就歸入該群組（支援中文）
-const GROUP_PREFIXES = {
-  DD: ['DD', '驅逐', '驅'],
-  CA: ['CA', 'CL', '巡洋', '巡'],
-  BB: ['BB', '戰艦', '戰'],
-};
-// 遊戲回報的艦種 → 群組代號
-const SHIP_CLASS = { DESTROYER: 'DD', CRUISER: 'CA', BATTLESHIP: 'BB' };
-
 
 export default {
   async fetch(request, env) {
@@ -51,12 +36,9 @@ export class Room {
     this.env = env;
   }
 
-  // ---- 房間設定（存在 Durable Object 儲存裡，所有人離線後會被清掉）----
+  // ---- 房間設定（存在 Durable Object 儲存裡，會永久保留）----
   async config() {
-    let cfg = await this.state.storage.get('cfg');
-    if (!cfg) cfg = { key: null, slots: DEFAULT_SLOTS };
-    if (cfg.slots && cfg.slots.join(',') === OLD_DEFAULT) cfg.slots = DEFAULT_SLOTS; // 舊版預設自動升級
-    return cfg;
+    return (await this.state.storage.get('cfg')) || { key: null };
   }
 
   sockets() {
@@ -83,7 +65,7 @@ export class Room {
     const [client, server] = Object.values(pair);
     this.state.acceptWebSocket(server);
     server.serializeAttachment({ role, name, slot, id: crypto.randomUUID().slice(0, 8) });
-    server.send(JSON.stringify({ type: 'hello', role, slots: cfg.slots }));
+    server.send(JSON.stringify({ type: 'hello', role }));
     await this.broadcastRoster();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -116,50 +98,9 @@ export class Room {
       return;
     }
 
-    if (msg.type === 'ship' && info.role === 'member') {
-      // 夥伴程式從遊戲內模組讀到的自己船名與艦種
-      info.ship = msg.ship ? String(msg.ship).slice(0, 40) : null;
-      const t = String(msg.shipType || '').toUpperCase().replace(/[^A-Z]/g, '');
-      info.shipClass = SHIP_CLASS[t] || null;
-      ws.serializeAttachment(info);
-      await this.broadcastRoster();
-      return;
-    }
-
-    if (msg.type === 'slots' && info.role === 'commander') {
-      const slots = (Array.isArray(msg.slots) ? msg.slots : [])
-        .map((s) => String(s).toUpperCase().slice(0, 8))
-        .filter(Boolean)
-        .slice(0, 21);
-      const cfg = await this.config();
-      cfg.slots = slots.length ? slots : DEFAULT_SLOTS;
-      await this.state.storage.put('cfg', cfg);
-      await this.broadcastRoster();
-      return;
-    }
-
-    if (msg.type === 'cmd' && info.role === 'commander') {
-      // to：['BB1']、['group:DD']、['all'] 的任意組合
-      const to = (Array.isArray(msg.to) ? msg.to : ['all']).map((t) => String(t).toUpperCase());
-      const out = {
-        type: 'cmd',
-        id: String(msg.id || now).slice(0, 32),
-        text: String(msg.text || '').slice(0, 80),
-        to,
-        from: info.name,
-        ts: now,
-      };
-      if (!out.text) return;
-      let delivered = [];
-      for (const s of this.sockets()) {
-        if (s.info.role !== 'member') continue;
-        if (matches(to, s.info.slot, s.info.shipClass)) {
-          safeSend(s.ws, out);
-          delivered.push(s.info.slot);
-        }
-      }
-      // 會長端（含會長自己的夥伴程式疊加層）也收到一份，方便確認已送出
-      this.toCommanders({ ...out, type: 'cmd_sent', delivered });
+    if (msg.type === 'cmd') {
+      // 指令功能已移除；讓還在用舊版的會長知道指令沒有送出
+      safeSend(ws, { type: 'error', text: '指令功能已移除，請更新 WarComms' });
       return;
     }
 
@@ -171,16 +112,10 @@ export class Room {
         grid: msg.grid ? String(msg.grid).slice(0, 4) : null,
         slot: info.slot,
         name: info.name,
-        ship: info.ship || null,
         ts: now,
       };
       if (!out.text) return;
       this.toCommanders(out);
-      return;
-    }
-
-    if (msg.type === 'ack' && info.role === 'member') {
-      this.toCommanders({ type: 'ack', cmdId: String(msg.cmdId || ''), slot: info.slot, name: info.name, ship: info.ship || null, ts: now });
       return;
     }
 
@@ -196,12 +131,11 @@ export class Room {
   }
 
   async broadcastRoster() {
-    const cfg = await this.config();
     const members = this.sockets()
       .filter((s) => s.info.role === 'member')
-      .map((s) => ({ slot: s.info.slot, name: s.info.name, ship: s.info.ship || null, shipClass: s.info.shipClass || null }));
+      .map((s) => ({ slot: s.info.slot, name: s.info.name }));
     const commanders = this.sockets().filter((s) => s.info.role === 'commander').length;
-    const roster = { type: 'roster', slots: cfg.slots, members, commanders };
+    const roster = { type: 'roster', members, commanders };
     for (const s of this.sockets()) safeSend(s.ws, roster);
   }
 
@@ -218,27 +152,9 @@ export class Room {
 
   async afterLeave(ws) {
     const left = this.sockets().filter((s) => s.ws !== ws && s.ws.readyState === 1);
-    if (left.length === 0) return; // 房間設定、密碼與簡報卡會保留
+    if (left.length === 0) return; // 房間密碼會保留
     await this.broadcastRoster();
   }
-}
-
-function matches(to, slot, shipClass) {
-  if (!slot) return to.includes('ALL') || (shipClass && to.includes('GROUP:' + shipClass));
-  for (const t of to) {
-    if (t === 'ALL') return true;
-    if (t === slot) return true;
-    if (t.startsWith('GROUP:')) {
-      // 有遊戲回報的艦種時以艦種為準，否則看位置名稱開頭
-      if (shipClass) {
-        if (t.slice(6) === shipClass) return true;
-        continue;
-      }
-      const prefixes = GROUP_PREFIXES[t.slice(6)] || [t.slice(6)];
-      if (prefixes.some((p) => slot.startsWith(p))) return true;
-    }
-  }
-  return false;
 }
 
 function safeSend(ws, obj) {
