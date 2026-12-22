@@ -39,7 +39,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.6.0'
+VERSION = '0.6.1'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -88,7 +88,7 @@ ctrl+numpad8 = 敵方開煙 | enemy
 ; 自動回報自己的血量：從畫面左下角自己船隻的血條算出百分比，低於門檻時送出一則回報（yes / no）
 enabled = yes
 ; 低於這些百分比時回報，用逗號分隔
-thresholds = 60, 40, 10
+thresholds = 75, 50, 25
 ; 回報內容，{percent} 會換成當下的百分比
 text = 我血剩 {percent}%
 ; 遊戲介面縮放倍率：auto 會自動尋找，找不到時可填 1、1.25、1.5 等數字
@@ -155,6 +155,8 @@ def load_config():
     if cfg.has_section('auto_report'):   # v0.5 依顏色回報的設定
         cfg.remove_option('auto_report', 'yellow')
         cfg.remove_option('auto_report', 'red')
+        if cfg['auto_report'].get('thresholds') == '60, 40, 10':   # v0.6.0 的預設值，自己改過的不動
+            cfg.remove_option('auto_report', 'thresholds')
     # 舊版設定檔缺少的區段，用內建預設補上
     defaults = configparser.ConfigParser(interpolation=None)
     defaults.optionxform = str

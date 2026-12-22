@@ -12,7 +12,7 @@ import threading
 import time
 
 GREEN, YELLOW, RED = 'green', 'yellow', 'red'
-DEFAULT_THRESHOLDS = (60, 40, 10)
+DEFAULT_THRESHOLDS = (75, 50, 25)
 
 # 遊戲介面 100% 時的位置，以遊戲視窗「左下角」為原點（左, 上, 右, 下），上下為離底部的距離
 SILHOUETTE = (30, 290, 222, 249)   # 船隻側影
@@ -357,7 +357,7 @@ class HpWatcher:
 
 
 def parse_thresholds(text):
-    """'60, 40, 10' → [60, 40, 10]；看不懂的項目略過，全部無效時用預設值。"""
+    """'75, 50, 25' → [75, 50, 25]；看不懂的項目略過，全部無效時用預設值。"""
     found = {int(n) for n in re.findall(r'\d+', text)}
     return sorted((n for n in found if 1 <= n <= 99), reverse=True) or list(DEFAULT_THRESHOLDS)
 

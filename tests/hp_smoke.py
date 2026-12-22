@@ -111,7 +111,7 @@ def test_reading():
 
 def test_rules():
     base, full = fixture('hud_ca'), (1920, 1080)
-    ship = {p: screen(damaged(base, p), full) for p in (100, 80, 63, 58, 50, 35, 8)}
+    ship = {p: screen(damaged(base, p), full) for p in (100, 85, 78, 72, 60, 45, 20)}
     sea = screen(Image.new('RGB', (480, 320), (60, 80, 100)), full)
     fire = sea.copy()   # 火光、夕陽：鮮豔但顏色很雜
     noise = Image.effect_noise((480, 320), 90)
@@ -124,20 +124,20 @@ def test_rules():
         return [min(ship, key=lambda p: abs(p - r)) for r in reports], watcher
 
     assert run((sea, 5), (fire, 5))[1].percent is None, '沒有血條不該進入戰鬥狀態'
-    assert run((100, 5), (80, 5), (63, 5))[0] == [], '高於門檻不回報'
-    assert run((100, 5), (58, 4), (50, 4), (35, 4), (8, 4))[0] == [58, 35, 8], '每個門檻各回報一次'
-    assert run((100, 5), (35, 5))[0] == [35], '一次掉過兩個門檻只回報一次'
-    assert run((35, 6))[0] == [], '中途開啟時不補報'
-    assert run((35, 6), (8, 4))[0] == [8]
+    assert run((100, 5), (85, 5), (78, 5))[0] == [], '高於門檻不回報'
+    assert run((100, 5), (72, 4), (60, 4), (45, 4), (20, 4))[0] == [72, 45, 20], '每個門檻各回報一次'
+    assert run((100, 5), (45, 5))[0] == [45], '一次掉過兩個門檻只回報一次'
+    assert run((45, 6))[0] == [], '中途開啟時不補報'
+    assert run((45, 6), (20, 4))[0] == [20]
     assert run((100, 5), (fire, 3), (100, 3))[0] == [], '火光蓋住血條不該誤報'
-    assert run((100, 5), (35, 0.8), (100, 3))[0] == [], '短暫跳動不該回報'
-    assert run((100, 5), (58, 4), (63, 40), (58, 4))[0] == [58], '在門檻附近來回不重複'
-    assert run((100, 5), (58, 4), (80, 4), (58, 4))[0] == [58], '30 秒內不重複'
-    assert run((100, 5), (58, 4), (80, 40), (58, 4))[0] == [58, 58], '補血後再掉下來要重新回報'
-    assert run((100, 5), (58, 4), (None, 60), (58, 4))[0] == [58], '切出再切回不重複回報'
-    assert run((100, 5), (58, 4), (sea, 10), (100, 5), (58, 4))[0] == [58, 58], '下一場重新開始'
-    assert hp.parse_thresholds('60、40, 10%') == [60, 40, 10]
-    assert hp.parse_thresholds('abc') == [60, 40, 10]
+    assert run((100, 5), (45, 0.8), (100, 3))[0] == [], '短暫跳動不該回報'
+    assert run((100, 5), (72, 4), (78, 40), (72, 4))[0] == [72], '在門檻附近來回不重複'
+    assert run((100, 5), (72, 4), (85, 4), (72, 4))[0] == [72], '30 秒內不重複'
+    assert run((100, 5), (72, 4), (85, 40), (72, 4))[0] == [72, 72], '補血後再掉下來要重新回報'
+    assert run((100, 5), (72, 4), (None, 60), (72, 4))[0] == [72], '切出再切回不重複回報'
+    assert run((100, 5), (72, 4), (sea, 10), (100, 5), (72, 4))[0] == [72, 72], '下一場重新開始'
+    assert hp.parse_thresholds('75、50, 25%') == [75, 50, 25]
+    assert hp.parse_thresholds('abc') == [75, 50, 25]
     print('規則：通過')
 
 
@@ -187,8 +187,8 @@ def test_screen():
     root.destroy()
     print('單次擷取＋判斷：平均 %.0f ms、最久 %.0f ms' % (1000 * sum(spent) / len(spent), 1000 * max(spent)))
     print('回報：', reports)
-    assert len(reports) == 2 and abs(reports[0] - 35) <= 1 and abs(reports[1] - 8) <= 1, reports
-    assert len(os.listdir(folder)) == 3, '應該存下開場與兩次回報的紀錄'
+    assert len(reports) == 3 and all(abs(a - b) <= 1 for a, b in zip(reports, (69, 35, 8))), reports
+    assert len(os.listdir(folder)) == 4, '應該存下開場與三次回報的紀錄'
     print('螢幕擷取：通過')
 
 
