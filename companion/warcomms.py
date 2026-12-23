@@ -39,7 +39,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.6.1'
+VERSION = '0.7.0'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -48,7 +48,7 @@ events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
 DEFAULT_CONFIG = r'''; WarComms 夥伴程式設定檔
 ; 第一次執行會自動複製成 config.ini，之後改 config.ini 即可。
-; 啟動時會跳出對話框讓你確認房號、暱稱與位置，所以不用每次手動改這裡。
+; 啟動時會跳出對話框讓你確認房號、密碼與暱稱，所以不用每次手動改這裡。
 
 [connection]
 ; 部署 Cloudflare Worker 後得到的網址
@@ -56,8 +56,6 @@ server = https://warcomms.scc-cw.workers.dev
 room = CLAN01
 key =
 name =
-; 你這場負責的位置，例如 DD1、BB2
-slot =
 
 [game]
 ; 戰艦世界安裝資料夾（裡面有 bin 資料夾的那一層）
@@ -85,11 +83,11 @@ ctrl+numpad7 = 我已就位 | status
 ctrl+numpad8 = 敵方開煙 | enemy
 
 [auto_report]
-; 自動回報自己的血量：從畫面左下角自己船隻的血條算出百分比，低於門檻時送出一則回報（yes / no）
+; 自動回報自己的血量：從畫面左下角自己船隻的血條算出百分比，到達門檻時送出一則回報（yes / no）
 enabled = yes
-; 低於這些百分比時回報，用逗號分隔
+; 血量到達這些百分比（±5% 以內）時回報門檻值，用逗號分隔
 thresholds = 75, 50, 25
-; 回報內容，{percent} 會換成當下的百分比
+; 回報內容，{percent} 會換成百分比
 text = 我血剩 {percent}%
 ; 遊戲介面縮放倍率：auto 會自動尋找，找不到時可填 1、1.25、1.5 等數字
 hp_scale = auto
@@ -120,6 +118,8 @@ show_hp_panel = off
 hp_font_size = 13
 '''
 
+DEFAULT_SERVER = 'https://warcomms.scc-cw.workers.dev'
+
 GAME_DIR_GUESSES = [
     r'C:\Games\World_of_Warships',
     r'D:\Games\World_of_Warships',
@@ -146,12 +146,13 @@ def load_config():
         with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
             f.write(DEFAULT_CONFIG)
     cfg.read(CONFIG_PATH, encoding='utf-8')
-    # 指令功能與身分區分已移除，清掉舊版設定檔留下的項目
+    # 指令、身分與位置都已移除，清掉舊版設定檔留下的項目
     cfg.remove_section('commands')
     if cfg.has_section('keys'):
         cfg.remove_option('keys', 'ack')
     if cfg.has_section('connection'):
         cfg.remove_option('connection', 'role')
+        cfg.remove_option('connection', 'slot')
     if cfg.has_section('auto_report'):   # v0.5 依顏色回報的設定
         cfg.remove_option('auto_report', 'yellow')
         cfg.remove_option('auto_report', 'red')
@@ -308,7 +309,7 @@ def clean_server(text):
     text = text.strip()
     if text and '://' not in text:
         text = 'https://' + text
-    m = re.match(r'(https?://[^/\s]+)', text, re.I)
+    m = re.match(r'(https?://(?:[^/\s]+\.[^/\s]+|localhost(?::\d+)?))(?:/|$)', text, re.I)
     return m.group(1) if m else ''
 
 
@@ -324,7 +325,7 @@ def connection_problem(server, room):
 
 
 class Link:
-    def __init__(self, server, room, key, name, slot):
+    def __init__(self, server, room, key, name):
         server = clean_server(server)
         base = server
         if base.startswith('https://'):
@@ -332,10 +333,10 @@ class Link:
         elif base.startswith('http://'):
             base = 'ws://' + base[7:]
         from urllib.parse import urlencode
-        q = urlencode({'key': key, 'name': name, 'slot': slot or ''})
+        q = urlencode({'key': key, 'name': name})
         self.url = '%s/ws/%s?%s' % (base, room.upper(), q)
         self.room, self.key = room.upper(), key
-        self.slot, self.name = slot, name
+        self.name = name
         self.ws = None
         self.connected = False
         self._stop = False
@@ -364,8 +365,6 @@ class Link:
         self.connected = True
         self._retry = 2
         events.put(('conn', True))
-        if self.slot:
-            self.send({'type': 'claim', 'slot': self.slot, 'name': self.name})
 
     def _on_close(self, ws, code, msg):
         self.connected = False
@@ -376,7 +375,7 @@ class Link:
         if code in (403, 404):
             self._stop = True   # 再試也不會成功
             events.put(('conn_error', '房間密碼錯誤，請結束 WarComms 後重新輸入' if code == 403
-                        else '找不到房間，請結束 WarComms 後檢查房號與伺服器網址'))
+                        else '找不到房間，請結束 WarComms 後檢查房號'))
         elif code:
             events.put(('conn_error', '雲端暫時無法使用（代碼 %s），稍後自動重試' % code))
         else:
@@ -984,7 +983,7 @@ def beep(kind='info'):
 # ---------------------------------------------------------------- 啟動對話框
 
 def setup_dialog(cfg):
-    """每次啟動讓使用者確認房號、暱稱、位置（成員不固定，位置常常要換）。"""
+    """每次啟動讓使用者確認房號、密碼與暱稱。"""
     import tkinter as tk
     from tkinter import ttk
     c = cfg['connection']
@@ -993,8 +992,9 @@ def setup_dialog(cfg):
     root.title('WarComms 夥伴程式 v' + VERSION)
     root.attributes('-topmost', True)
     fields = {}
-    rows = [('server', '伺服器網址'), ('room', '房號（3～32 個英文或數字）'), ('key', '房間密碼'),
-            ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（DD1～7、CA1～7、BB1～7）'),
+    # 網址不再讓使用者填；設定檔裡的若是壞的就換回預設值
+    c['server'] = clean_server(c.get('server', '')) or DEFAULT_SERVER
+    rows = [('room', '房號（3～32 個英文或數字）'), ('key', '房間密碼'), ('name', '暱稱'),
             ('game_dir', '遊戲資料夾（含 bin 的那層）')]
     for i, (k, label) in enumerate(rows):
         ttk.Label(root, text=label).grid(row=i, column=0, sticky='w', padx=8, pady=4)
@@ -1004,13 +1004,15 @@ def setup_dialog(cfg):
         fields[k] = e
     auto = tk.BooleanVar(value=is_on(cfg['auto_report'].get('enabled', 'yes')))
     levels = '、'.join('%d%%' % t for t in hpwatch.parse_thresholds(cfg['auto_report'].get('thresholds', '')))
-    ttk.Checkbutton(root, text='血量低於 %s 時自動回報' % levels, variable=auto).grid(
+    ttk.Checkbutton(root, text='血量剩 %s 時自動回報' % levels, variable=auto).grid(
         row=len(rows), column=1, sticky='w', padx=8, pady=4)
     problem = tk.Label(root, text='', fg='#c62828', wraplength=520, justify='left')
     result = {}
 
     def ok():
-        text = connection_problem(fields['server'].get(), fields['room'].get().strip())
+        text = connection_problem(c['server'], fields['room'].get().strip())
+        if not text and not fields['name'].get().strip():
+            text = '請填寫暱稱，大家才知道是誰回報的'
         if text:
             problem.config(text=text)
             problem.grid(row=len(rows) + 1, column=0, columnspan=2, sticky='w', padx=8)
@@ -1018,8 +1020,6 @@ def setup_dialog(cfg):
         cfg['auto_report']['enabled'] = 'yes' if auto.get() else 'no'
         for k, e in fields.items():
             c[k] = e.get().strip()
-        c['server'] = clean_server(c['server'])
-        c['slot'] = c['slot'].upper()
         cfg['game']['game_dir'] = c.pop('game_dir', '')
         result['ok'] = True
         root.destroy()
@@ -1035,13 +1035,12 @@ class App:
     def __init__(self, cfg, console=False):
         self.cfg = cfg
         c = cfg['connection']
-        self.slot = c.get('slot', '').upper() or None
         self.name = c.get('name', '') or '隊員'
         self.game_dir = cfg['game'].get('game_dir', '') if cfg.has_section('game') else ''
         mod_dir, install_msg = install_mod(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
         self.bridge = GameBridge(mod_dir)
         self.link = Link(c.get('server', ''), c.get('room', ''), c.get('key', ''),
-                         self.name, self.slot)
+                         self.name)
         self.reports = []  # (hotkey, text, kind)
         if cfg.has_section('reports'):
             for hk, val in cfg['reports'].items():
@@ -1149,15 +1148,12 @@ class App:
     def on_message(self, m):
         t = m.get('type')
         if t == 'report':
-            who = (m.get('name') or '?') + ('（%s）' % m['slot'] if m.get('slot') else '')
             meta = time.strftime('%H:%M:%S') + (('　' + m['grid']) if m.get('grid') else '')
-            self.ui_report(meta, '%s　%s' % (who, m.get('text', '')), m.get('kind'))
+            self.ui_report(meta, '%s　%s' % (m.get('name') or '?', m.get('text', '')), m.get('kind'))
             if not m.get('mine'):  # 自己送出的已有「✓ 已送出」提示，不再出聲
                 beep(m.get('kind'))
         elif t == 'roster':
             self.members = len(m.get('members') or [])
-        elif t == 'claimed':
-            self.notice = '已認領位置 %s' % m.get('slot')
         elif t == 'error':
             self.notice = m.get('text', '')
             self.log(self.notice)
@@ -1221,7 +1217,7 @@ class App:
         grid = self.bridge.position()
         parts = ['WarComms v' + VERSION,
                  '● 已連線' if self.connected else '○ 未連線',
-                 '%s（%s）' % (self.name, self.slot or '未選位置')]
+                 self.name]
         if self.connected:
             parts.append('%d 人在線' % self.members)
         if grid:

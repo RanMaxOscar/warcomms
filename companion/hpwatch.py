@@ -140,12 +140,15 @@ def read_hp(frame, scale):
 class HpTracker:
     """把每次讀到的百分比變成「該不該回報」。
 
-    低於門檻並維持一段時間才算數；一次掉過好幾個門檻只回報一次。
-    補血超過門檻一截之後，再掉下來才會重新回報。"""
-    STABLE = 1.2
+    血量掉進「門檻 ± BAND」就回報門檻值，例如 70%～80% 都回報 75%；
+    一次重傷直接跳過某個範圍時，改報當下的實際百分比，免得完全沒有通知。
+    每個範圍只回報一次，要補血離開範圍一截之後再掉下來才會重新回報。"""
+    BAND = 5
+    STABLE = 0.6    # 掉進範圍後維持這麼久才算數，濾掉瞬間誤讀
+    ADOPT = 1.2     # 剛找到血條時的確認時間
     GONE = 5.0
     COOLDOWN = 30.0
-    REARM = 5       # 補血到「門檻 + 5%」以上才重新啟用
+    REARM = 5       # 補血到「門檻 + BAND + REARM」以上才重新啟用
 
     def __init__(self, thresholds=DEFAULT_THRESHOLDS):
         self.thresholds = sorted(thresholds, reverse=True)
@@ -176,15 +179,16 @@ class HpTracker:
                 return None
             if self._seen_since is None:
                 self._seen_since = now
-            if now - self._seen_since < self.STABLE:
+            if now - self._seen_since < self.ADOPT:
                 return None
-            # 剛找到血條：已經低於的門檻不補報，避免中途開啟程式時誤報
-            self._fired = {t: now for t in self.thresholds if percent < t}
+            # 剛找到血條：已經到達的門檻不補報，避免中途開啟程式時誤報
+            self._fired = {t: now for t in self._reached(percent)}
         self.percent, self._last_seen = percent, now
-        for t in [t for t in self._fired if percent >= t + self.REARM]:
+        for t in [t for t in self._fired if percent >= t + self.BAND + self.REARM]:
             if now - self._fired[t] >= self.COOLDOWN:
                 del self._fired[t]
-        if not any(percent < t and t not in self._fired for t in self.thresholds):
+        reached = self._reached(percent)
+        if all(t in self._fired for t in reached):
             self._below_since = None
             return None
         if self._below_since is None:
@@ -192,10 +196,13 @@ class HpTracker:
         if now - self._below_since < self.STABLE:
             return None
         self._below_since = None
-        for t in self.thresholds:
-            if percent < t:
-                self._fired[t] = now
-        return percent
+        for t in reached:
+            self._fired[t] = now
+        return reached[-1] if percent >= reached[-1] - self.BAND else percent
+
+    def _reached(self, percent):
+        """已經掉進或掉過的門檻，由高到低。"""
+        return [t for t in self.thresholds if percent <= t + self.BAND]
 
 
 class ScreenGrabber:
@@ -258,9 +265,9 @@ class ScreenGrabber:
 
 
 class HpWatcher:
-    """背景執行緒：定時看一次血條，低於門檻時呼叫 on_report(百分比)。"""
+    """背景執行緒：定時看一次血條，到達門檻時呼叫 on_report(百分比)。"""
     SCAN_INTERVAL = 1.0     # 還沒找到血條
-    TRACK_INTERVAL = 0.4    # 戰鬥中
+    TRACK_INTERVAL = 0.3    # 戰鬥中
 
     def __init__(self, get_window, on_report, thresholds=DEFAULT_THRESHOLDS, scale='auto', snapshot_dir=None,
                  grabber_factory=ScreenGrabber):

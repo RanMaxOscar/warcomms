@@ -63,9 +63,9 @@ def center(w):
     return w.winfo_rootx() + w.winfo_width() // 2, w.winfo_rooty() + w.winfo_height() // 2
 
 
-def make_app(slot, sent):
+def make_app(sent):
     cfg = wc.load_config()
-    cfg['connection'].update(room='TEST01', name='滄影', slot=slot)
+    cfg['connection'].update(room='TEST01', name='滄影')
     cfg['game']['game_dir'] = ''
     app = wc.App(cfg)
     app.connected = True
@@ -81,7 +81,7 @@ def test_connection_fields():
     for server in (good, good + '/', good + '/panel', 'warcomms.scc-cw.workers.dev', ' %s ' % good):
         assert wc.clean_server(server) == good, server
     assert wc.connection_problem(good, 'CLAN01') == ''
-    for server, room in ((good, ''), (good, '窩窩屎'), (good, 'AB'), (good, 'CLAN 01'), ('', 'CLAN01')):
+    for server, room in ((good, ''), (good, '窩窩屎'), (good, 'AB'), (good, 'CLAN 01'), ('', 'CLAN01'), ('bad', 'CLAN01')):
         assert wc.connection_problem(server, room), (server, room)
 
 
@@ -104,7 +104,7 @@ def main():
     try:
         time.sleep(2)
         sent = []
-        app = make_app('DD1', sent)
+        app = make_app(sent)
         spin(app, 0.8)
         panel = app.overlay.panel
         if wc.IS_WIN:
@@ -164,7 +164,7 @@ def main():
         assert not panel.collapsed and foreground() == before
         app.overlay.root.destroy()
 
-        app = make_app('DD1', [])
+        app = make_app([])
         app.on_message({'type': 'roster', 'members': [{}, {}, {}]})
         for name, slot, grid, text, kind in [
                 ('小明', 'BB1', None, '我已就位', 'status'), ('滄影', 'DD1', 'D5', '前方發現 DD', 'enemy'),
