@@ -7,6 +7,7 @@ WarComms 夥伴程式
   - 連上雲端房間（Cloudflare Worker），收發狀態回報
   - 讀取遊戲內模組寫出的 position.json，回報時自動附上自己的格位
   - 用全域快捷鍵，或直接點遊戲畫面上的按鈕送出回報（不攔截遊戲、不讀遊戲記憶體）
+  - 從畫面左下角自己的血條算出剩餘血量，低於設定的百分比時自動回報（可關閉）
   - 把同房間所有人的回報直接顯示在遊戲畫面上（不分指揮或隊員）
   - P0 驗證：寫出 inbox_test.txt，讓遊戲內模組測試能否讀外部檔
 
@@ -19,7 +20,10 @@ import glob
 import json
 import os
 import queue
+import re
 import sys
+import socket
+import ssl
 import threading
 import time
 
@@ -29,13 +33,15 @@ except ImportError:
     print('缺少套件，請先執行：pip install websocket-client')
     sys.exit(1)
 
+import hpwatch
+
 IS_WIN = sys.platform == 'win32'
 if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe 旁邊
     HERE = os.path.dirname(os.path.abspath(sys.executable))
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.4.1'
+VERSION = '0.8.1'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -44,7 +50,7 @@ events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
 DEFAULT_CONFIG = r'''; WarComms 夥伴程式設定檔
 ; 第一次執行會自動複製成 config.ini，之後改 config.ini 即可。
-; 啟動時會跳出對話框讓你確認房號、暱稱與位置，所以不用每次手動改這裡。
+; 啟動時會跳出對話框讓你確認房號、密碼與暱稱，所以不用每次手動改這裡。
 
 [connection]
 ; 部署 Cloudflare Worker 後得到的網址
@@ -52,8 +58,6 @@ server = https://warcomms.scc-cw.workers.dev
 room = CLAN01
 key =
 name =
-; 你這場負責的位置，例如 DD1、BB2
-slot =
 
 [game]
 ; 戰艦世界安裝資料夾（裡面有 bin 資料夾的那一層）
@@ -68,17 +72,27 @@ layout = ctrl+alt+home
 [reports]
 ; 格式：快捷鍵 = 回報內容 | 類型
 ; 同時決定遊戲畫面上的回報按鈕：這裡有幾行就有幾顆按鈕，順序相同
-; 類型決定左側色條：danger（紅）、help（橘）、enemy（紫）、status（綠）、info（白）
+; 類型決定樣式：request（請求，橘底白字）；其餘只有左側色條不同：
+; danger（紅）、help（橘）、enemy（紫）、status（綠）、info（白）
 ; 可用按鍵：ctrl / alt / shift + numpad0-9、f1-f24、字母、數字、insert、home…
 ; 注意：避開遊戲本身用到的按鍵組合。
-ctrl+numpad1 = 我被雷達了 | danger
-ctrl+numpad2 = 我被偵測了 | danger
-ctrl+numpad3 = 需要支援 | help
-ctrl+numpad4 = 前方發現 DD | enemy
-ctrl+numpad5 = 前方發現 BB／CA | enemy
-ctrl+numpad6 = 我血量低，準備撤 | help
-ctrl+numpad7 = 我已就位 | status
-ctrl+numpad8 = 敵方開煙 | enemy
+ctrl+numpad1 = 我要推進，請求許可 | request
+ctrl+numpad2 = 我想開雷達，請求許可 | request
+ctrl+numpad3 = 我閒置了，請求指令 | request
+ctrl+numpad4 = 我被集火 | danger
+ctrl+numpad5 = 我被長亮 | danger
+ctrl+numpad6 = 收到，滄影 | status
+ctrl+numpad7 = 撤退 | status
+
+[auto_report]
+; 自動回報自己的血量：從畫面左下角自己船隻的血條算出百分比，到達門檻時送出一則回報（yes / no）
+enabled = yes
+; 血量到達這些百分比（±5% 以內）時回報門檻值，用逗號分隔
+thresholds = 75, 50, 25
+; 回報內容，{percent} 會換成百分比
+text = 我血剩 {percent}%
+; 遊戲介面縮放倍率：auto 會自動尋找，找不到時可填 1、1.25、1.5 等數字
+hp_scale = auto
 
 [overlay]
 ; 只在遊戲視窗位於前景時顯示疊加層（yes / no）
@@ -106,6 +120,20 @@ show_hp_panel = off
 hp_font_size = 13
 '''
 
+# v0.7 以前的預設回報，升級時換成新的內容
+OLD_REPORTS = {
+    'ctrl+numpad1': '我被雷達了 | danger',
+    'ctrl+numpad2': '我被偵測了 | danger',
+    'ctrl+numpad3': '需要支援 | help',
+    'ctrl+numpad4': '前方發現 DD | enemy',
+    'ctrl+numpad5': '前方發現 BB／CA | enemy',
+    'ctrl+numpad6': '我血量低，準備撤 | help',
+    'ctrl+numpad7': '我已就位 | status',
+    'ctrl+numpad8': '敵方開煙 | enemy',
+}
+
+DEFAULT_SERVER = 'https://warcomms.scc-cw.workers.dev'
+
 GAME_DIR_GUESSES = [
     r'C:\Games\World_of_Warships',
     r'D:\Games\World_of_Warships',
@@ -132,12 +160,18 @@ def load_config():
         with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
             f.write(DEFAULT_CONFIG)
     cfg.read(CONFIG_PATH, encoding='utf-8')
-    # 指令功能與身分區分已移除，清掉舊版設定檔留下的項目
+    # 指令、身分與位置都已移除，清掉舊版設定檔留下的項目
     cfg.remove_section('commands')
     if cfg.has_section('keys'):
         cfg.remove_option('keys', 'ack')
     if cfg.has_section('connection'):
         cfg.remove_option('connection', 'role')
+        cfg.remove_option('connection', 'slot')
+    if cfg.has_section('auto_report'):   # v0.5 依顏色回報的設定
+        cfg.remove_option('auto_report', 'yellow')
+        cfg.remove_option('auto_report', 'red')
+        if cfg['auto_report'].get('thresholds') == '60, 40, 10':   # v0.6.0 的預設值，自己改過的不動
+            cfg.remove_option('auto_report', 'thresholds')
     # 舊版設定檔缺少的區段，用內建預設補上
     defaults = configparser.ConfigParser(interpolation=None)
     defaults.optionxform = str
@@ -147,6 +181,16 @@ def load_config():
             cfg.add_section(sec)
             for k, v in defaults[sec].items():
                 cfg[sec][k] = v
+        elif sec == 'auto_report':
+            for k, v in defaults[sec].items():
+                cfg[sec].setdefault(k, v)
+    # 舊的預設回報換成新的；使用者自己改過的那幾行保留
+    old = [k for k, v in cfg['reports'].items() if OLD_REPORTS.get(k) == v]
+    if old:
+        for k in old:
+            cfg.remove_option('reports', k)
+        custom = dict(cfg['reports'])
+        cfg['reports'] = {**defaults['reports'], **custom}
     if cfg.has_section('game'):
         gd = cfg['game'].get('game_dir', '')
         if not os.path.isdir(os.path.join(gd, 'bin')):
@@ -154,6 +198,10 @@ def load_config():
             if found:
                 cfg['game']['game_dir'] = found
     return cfg
+
+
+def is_on(value):
+    return value.strip().lower() in ('1', 'yes', 'true', 'on', 'all')
 
 
 def save_config(cfg):
@@ -277,50 +325,112 @@ class GameBridge:
 
 # ---------------------------------------------------------------- 雲端連線
 
+def clean_server(text):
+    """整理使用者填的伺服器網址：補上 https://，去掉主機後面多餘的路徑（例如舊的網頁位址）。"""
+    text = text.strip()
+    if text and '://' not in text:
+        text = 'https://' + text
+    m = re.match(r'(https?://(?:[^/\s]+\.[^/\s]+|localhost(?::\d+)?))(?:/|$)', text, re.I)
+    return m.group(1) if m else ''
+
+
+def connection_problem(server, room):
+    """房號或網址填錯時回傳說明文字，沒問題則回傳空字串。規則需和雲端一致。"""
+    if not clean_server(server):
+        return '伺服器網址不正確，應該像 https://warcomms.scc-cw.workers.dev'
+    if not room:
+        return '請填寫房號'
+    if not re.fullmatch(r'[A-Za-z0-9_-]{3,32}', room):
+        return '房號只能用英文、數字、- 和 _，長度 3～32 個字，不能有中文或空格'
+    return ''
+
+
+def ssl_context():
+    """系統憑證再加上內建的 certifi：有些 Windows 缺少根憑證，只靠系統的會連不上。"""
+    context = ssl.create_default_context()
+    try:
+        import certifi
+        context.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass
+    return context
+
+
+def network_problem(error, server):
+    """沒有連到雲端時，依錯誤種類說明原因。"""
+    host = server.split('://')[-1]
+    if isinstance(error, (socket.gaierror, websocket.WebSocketAddressException)):
+        reason = '查不到 %s，請檢查網路，或把 DNS 改成 1.1.1.1' % host
+    elif isinstance(error, ssl.SSLCertVerificationError):
+        reason = '安全憑證驗證失敗，請檢查電腦日期時間，或防毒軟體的 HTTPS 掃描'
+    elif isinstance(error, (TimeoutError, websocket.WebSocketTimeoutException)):
+        reason = '連線逾時，請檢查網路、防火牆或 VPN'
+    elif isinstance(error, (ConnectionError, ssl.SSLError, websocket.WebSocketConnectionClosedException)):
+        reason = '連線被中斷，請檢查防毒軟體、防火牆或 VPN'
+    else:
+        reason = '請檢查網路'
+    code = getattr(error, 'winerror', None) or getattr(error, 'errno', None)
+    return '連不上雲端：%s（%s%s），稍後自動重試' % (reason, type(error).__name__, ' %s' % code if code else '')
+
+
 class Link:
-    def __init__(self, server, room, key, name, slot):
-        base = server.rstrip('/')
+    def __init__(self, server, room, key, name):
+        server = clean_server(server)
+        base = server
         if base.startswith('https://'):
             base = 'wss://' + base[8:]
         elif base.startswith('http://'):
             base = 'ws://' + base[7:]
         from urllib.parse import urlencode
-        q = urlencode({'key': key, 'name': name, 'slot': slot or ''})
+        q = urlencode({'key': key, 'name': name})
+        self.server = server
         self.url = '%s/ws/%s?%s' % (base, room.upper(), q)
-        self.http_base = server.rstrip('/')
         self.room, self.key = room.upper(), key
-        self.slot, self.name = slot, name
+        self.name = name
         self.ws = None
         self.connected = False
         self._stop = False
+        self._retry = 2   # 下次重連前等待的秒數；連不上時逐次拉長，避免浪費雲端額度
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
+        sslopt = {'context': ssl_context()}
         while not self._stop:
             self.ws = websocket.WebSocketApp(
                 self.url,
                 on_open=self._on_open,
                 on_message=self._on_message,
                 on_close=self._on_close,
-                on_error=lambda ws, e: events.put(('status', '連線錯誤：%s' % e)))
-            self.ws.run_forever(ping_interval=20, ping_timeout=10)
+                on_error=self._on_error)
+            self.ws.run_forever(ping_interval=20, ping_timeout=10, sslopt=sslopt)
             self.connected = False
             events.put(('conn', False))
-            time.sleep(2)
+            if self._stop:
+                break
+            time.sleep(self._retry)
+            self._retry = min(self._retry * 2, 60)
 
     def _on_open(self, ws):
         self.connected = True
+        self._retry = 2
         events.put(('conn', True))
-        if self.slot:
-            self.send({'type': 'claim', 'slot': self.slot, 'name': self.name})
 
     def _on_close(self, ws, code, msg):
         self.connected = False
         events.put(('conn', False))
-        if code == 403 or (msg and '密碼' in str(msg)):
-            events.put(('status', '房間密碼錯誤'))
+
+    def _on_error(self, ws, error):
+        code = getattr(error, 'status_code', None)
+        if code in (403, 404):
+            self._stop = True   # 再試也不會成功
+            events.put(('conn_error', '房間密碼錯誤，請結束 WarComms 後重新輸入' if code == 403
+                        else '找不到房間，請結束 WarComms 後檢查房號'))
+        elif code:
+            events.put(('conn_error', '雲端暫時無法使用（代碼 %s），稍後自動重試' % code))
+        else:
+            events.put(('conn_error', network_problem(error, self.server)))
 
     def _on_message(self, ws, raw):
         try:
@@ -423,6 +533,7 @@ class GameWatcher:
     def __init__(self):
         self.pid = None
         self.seen = False
+        self.window = None    # 遊戲在前景時的視窗代碼
         self._handle = None
         if IS_WIN:
             import ctypes
@@ -460,13 +571,16 @@ class GameWatcher:
             return True
         hwnd = self.u32.GetForegroundWindow()
         if not hwnd:
+            self.window = None
             return False
         pid, exe = self._exe_of_window(hwnd)
         if GAME_EXE_KEYWORD in os.path.basename(exe).lower():
             if pid != self.pid:
                 self._track(pid)
             self.seen = True
+            self.window = hwnd
             return True
+        self.window = None
         return False
 
     def _track(self, pid):
@@ -484,7 +598,9 @@ class GameWatcher:
 
 # ---------------------------------------------------------------- 疊加層
 
-KIND_COLORS = {'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
+# 有底色的醒目回報：類型 → (底色, 快消失前的字色)，文字一律白色
+BOXES = {'hp': ('#d32f2f', '#f0b4b4'), 'request': ('#d9580a', '#f7cfb0')}
+KIND_COLORS = {'hp': '#ffffff', 'request': '#ff8a1f', 'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
 
 
 def kind_color(kind):
@@ -833,14 +949,18 @@ class Overlay:
                 self.panel.set_visible(visible)
 
     def add_report(self, meta, text, kind):
-        """回報卡：左側類型色條、小字時間與位置、大字內容；新的在最上面，不加底色。"""
-        bg = self.TRANSPARENT
+        """回報卡：左側類型色條、小字時間與位置、大字內容；新的在最上面。
+
+        一般回報是無底黃字；自動血量是紅底白字、請求是橘底白字，一眼就能分開。"""
+        box = BOXES.get(kind)
+        bg, fg = (box[0], '#ffffff') if box else (self.TRANSPARENT, self.color)
+        dim = box[1] if box else '#8f7a35'
         row = self.tk.Frame(self.report_frame, bg=bg)
-        self.tk.Frame(row, bg=kind_color(kind), width=5).pack(side='left', fill='y')
+        self.tk.Frame(row, bg='#ffffff' if box else kind_color(kind), width=5).pack(side='left', fill='y')
         labels = [
-            self.tk.Label(row, text=meta, fg=self.color, bg=bg, anchor='w', padx=8, pady=0,
+            self.tk.Label(row, text=meta, fg=fg, bg=bg, anchor='w', padx=8, pady=0,
                           font=(self.font, max(self.report_font_size - 5, 9), 'bold')),
-            self.tk.Label(row, text=text, fg=self.color, bg=bg, anchor='w', padx=8, pady=0, justify='left',
+            self.tk.Label(row, text=text, fg=fg, bg=bg, anchor='w', padx=8, pady=0, justify='left',
                           wraplength=int(self.sw * 0.3), font=(self.font, self.report_font_size, 'bold')),
         ]
         for lbl in labels:
@@ -848,7 +968,7 @@ class Overlay:
         first = self.report_rows[-1][1] if self.report_rows else None
         row.pack(anchor='w', fill='x', pady=(0, 6), **({'before': first} if first else {}))
         self._drag_children(row)
-        self.report_rows.append((time.time(), row, labels))
+        self.report_rows.append((time.time(), row, labels, dim))
         while len(self.report_rows) > 8:
             self.report_rows.pop(0)[1].destroy()
 
@@ -868,15 +988,15 @@ class Overlay:
     def tick(self):
         now = time.time()
         keep = []
-        for t, row, labels in self.report_rows:
+        for t, row, labels, dim in self.report_rows:
             age = now - t
             if age > self.report_seconds:
                 row.destroy()
                 continue
             if age > self.report_seconds * 0.7:  # 快消失前先變暗，一眼分得出新舊
                 for lbl in labels:
-                    lbl.config(fg='#8f7a35')
-            keep.append((t, row, labels))
+                    lbl.config(fg=dim)
+            keep.append((t, row, labels, dim))
         self.report_rows = keep
 
 
@@ -906,7 +1026,7 @@ def beep(kind='info'):
     def play():
         try:
             import winsound
-            winsound.Beep(880 if kind in ('danger', 'help') else 660, 120)
+            winsound.Beep(880 if kind in ('danger', 'help', 'hp', 'request') else 660, 120)
         except Exception:
             pass  # 沒有音效裝置時不影響使用
     # Beep 會卡住呼叫端，放到背景執行緒避免連續回報時畫面停頓
@@ -916,7 +1036,7 @@ def beep(kind='info'):
 # ---------------------------------------------------------------- 啟動對話框
 
 def setup_dialog(cfg):
-    """每次啟動讓使用者確認房號、暱稱、位置（成員不固定，位置常常要換）。"""
+    """每次啟動讓使用者確認房號、密碼與暱稱。"""
     import tkinter as tk
     from tkinter import ttk
     c = cfg['connection']
@@ -925,8 +1045,9 @@ def setup_dialog(cfg):
     root.title('WarComms 夥伴程式 v' + VERSION)
     root.attributes('-topmost', True)
     fields = {}
-    rows = [('server', '伺服器網址'), ('room', '房號'), ('key', '房間密碼'),
-            ('name', '暱稱（建議填遊戲 ID）'), ('slot', '位置（DD1～7、CA1～7、BB1～7）'),
+    # 網址不再讓使用者填；設定檔裡的若是壞的就換回預設值
+    c['server'] = clean_server(c.get('server', '')) or DEFAULT_SERVER
+    rows = [('room', '房號（3～32 個英文或數字）'), ('key', '房間密碼'), ('name', '暱稱'),
             ('game_dir', '遊戲資料夾（含 bin 的那層）')]
     for i, (k, label) in enumerate(rows):
         ttk.Label(root, text=label).grid(row=i, column=0, sticky='w', padx=8, pady=4)
@@ -934,16 +1055,28 @@ def setup_dialog(cfg):
         e.insert(0, c.get(k, ''))
         e.grid(row=i, column=1, padx=8, pady=4)
         fields[k] = e
+    auto = tk.BooleanVar(value=is_on(cfg['auto_report'].get('enabled', 'yes')))
+    levels = '、'.join('%d%%' % t for t in hpwatch.parse_thresholds(cfg['auto_report'].get('thresholds', '')))
+    ttk.Checkbutton(root, text='血量剩 %s 時自動回報' % levels, variable=auto).grid(
+        row=len(rows), column=1, sticky='w', padx=8, pady=4)
+    problem = tk.Label(root, text='', fg='#c62828', wraplength=520, justify='left')
     result = {}
 
     def ok():
+        text = connection_problem(c['server'], fields['room'].get().strip())
+        if not text and not fields['name'].get().strip():
+            text = '請填寫暱稱，大家才知道是誰回報的'
+        if text:
+            problem.config(text=text)
+            problem.grid(row=len(rows) + 1, column=0, columnspan=2, sticky='w', padx=8)
+            return
+        cfg['auto_report']['enabled'] = 'yes' if auto.get() else 'no'
         for k, e in fields.items():
             c[k] = e.get().strip()
-        c['slot'] = c['slot'].upper()
         cfg['game']['game_dir'] = c.pop('game_dir', '')
         result['ok'] = True
         root.destroy()
-    ttk.Button(root, text='開始', command=ok).grid(row=len(rows), column=1, sticky='e', padx=8, pady=8)
+    ttk.Button(root, text='開始', command=ok).grid(row=len(rows) + 2, column=1, sticky='e', padx=8, pady=8)
     root.bind('<Return>', lambda e: ok())
     root.mainloop()
     return bool(result.get('ok'))
@@ -955,31 +1088,35 @@ class App:
     def __init__(self, cfg, console=False):
         self.cfg = cfg
         c = cfg['connection']
-        self.slot = c.get('slot', '').upper() or None
         self.name = c.get('name', '') or '隊員'
         self.game_dir = cfg['game'].get('game_dir', '') if cfg.has_section('game') else ''
         mod_dir, install_msg = install_mod(cfg['game'].get('game_dir', '') if cfg.has_section('game') else '')
         self.bridge = GameBridge(mod_dir)
         self.link = Link(c.get('server', ''), c.get('room', ''), c.get('key', ''),
-                         self.name, self.slot)
+                         self.name)
         self.reports = []  # (hotkey, text, kind)
         if cfg.has_section('reports'):
             for hk, val in cfg['reports'].items():
                 text, _, kind = val.partition('|')
                 self.reports.append((hk, text.strip(), (kind.strip() or 'info')))
+        self.hp_watch = None
+        auto = cfg['auto_report'] if cfg.has_section('auto_report') else {}
+        self.hp_text = auto.get('text', '').strip() or '我血剩 {percent}%'
+        self.auto_hp = is_on(auto.get('enabled', 'yes'))
         keys = cfg['keys'] if cfg.has_section('keys') else {}
         self.quit_key = keys.get('quit', 'ctrl+alt+end')
         self.layout_key = keys.get('layout', 'ctrl+alt+home')
         ov = cfg['overlay'] if cfg.has_section('overlay') else {}
-        self.only_with_game = ov.get('only_when_game_focused', 'yes').lower() in ('1', 'yes', 'true', 'on')
-        self.exit_with_game = ov.get('exit_with_game', 'yes').lower() in ('1', 'yes', 'true', 'on')
-        self.show_hp = ov.get('show_hp_panel', 'off').lower() in ('all', 'yes', 'on')
+        self.only_with_game = is_on(ov.get('only_when_game_focused', 'yes'))
+        self.exit_with_game = is_on(ov.get('exit_with_game', 'yes'))
+        self.show_hp = is_on(ov.get('show_hp_panel', 'off'))
         self.watcher = GameWatcher()
         self._next_watch = 0
-        self.show_buttons = ov.get('show_buttons', 'yes').lower() in ('1', 'yes', 'true', 'on')
+        self.show_buttons = is_on(ov.get('show_buttons', 'yes'))
         self.members = 0
         self.connected = False
         self.notice = install_msg
+        self.conn_error = None
         self.console = console
         self.overlay = None
         self.mod_dir = mod_dir
@@ -990,6 +1127,12 @@ class App:
         bindings = [(self.quit_key, ('quit', None)), (self.layout_key, ('layout', None))]
         bindings += [(hk, ('report', (text, kind))) for hk, text, kind in self.reports]
         start_hotkeys(bindings)
+        if self.auto_hp and hpwatch.SUPPORTED and not self.console:
+            self.hp_watch = hpwatch.HpWatcher(
+                lambda: self.watcher.window, lambda percent: events.put(('hp', percent)),
+                thresholds=hpwatch.parse_thresholds(self.cfg['auto_report'].get('thresholds', '')),
+                scale=self.cfg['auto_report'].get('hp_scale', 'auto'))
+            self.hp_watch.start()
         if self.console:
             threading.Thread(target=self._console_input, daemon=True).start()
             while True:
@@ -1038,6 +1181,11 @@ class App:
                 break
             if kind == 'conn':
                 self.connected = data
+                if data and self.notice == self.conn_error:
+                    self.notice = ''   # 已恢復連線，不再顯示舊的錯誤
+            elif kind == 'conn_error':
+                self.notice = self.conn_error = data
+                self.log(data)
             elif kind == 'status':
                 self.notice = data
                 self.log(data)
@@ -1045,20 +1193,19 @@ class App:
                 self.on_message(data)
             elif kind == 'hotkey':
                 self.on_hotkey(*data)
+            elif kind == 'hp':
+                self.on_hotkey('report', (self.hp_text.replace('{percent}', str(data)), 'hp'))
         self.refresh_status()
 
     def on_message(self, m):
         t = m.get('type')
         if t == 'report':
-            who = (m.get('name') or '?') + ('（%s）' % m['slot'] if m.get('slot') else '')
             meta = time.strftime('%H:%M:%S') + (('　' + m['grid']) if m.get('grid') else '')
-            self.ui_report(meta, '%s　%s' % (who, m.get('text', '')), m.get('kind'))
+            self.ui_report(meta, '%s　%s' % (m.get('name') or '?', m.get('text', '')), m.get('kind'))
             if not m.get('mine'):  # 自己送出的已有「✓ 已送出」提示，不再出聲
                 beep(m.get('kind'))
         elif t == 'roster':
             self.members = len(m.get('members') or [])
-        elif t == 'claimed':
-            self.notice = '已認領位置 %s' % m.get('slot')
         elif t == 'error':
             self.notice = m.get('text', '')
             self.log(self.notice)
@@ -1122,13 +1269,15 @@ class App:
         grid = self.bridge.position()
         parts = ['WarComms v' + VERSION,
                  '● 已連線' if self.connected else '○ 未連線',
-                 '%s（%s）' % (self.name, self.slot or '未選位置')]
+                 self.name]
         if self.connected:
             parts.append('%d 人在線' % self.members)
         if grid:
             parts.append('格位：' + grid)
-        if not self.mod_dir and not self.notice:
-            parts.append('找不到遊戲資料夾（請檢查 game_dir）')
+        if self.hp_watch:
+            percent = self.hp_watch.percent
+            parts.append('自動血量：' + ('無法使用' if self.hp_watch.failed else
+                                     '等待戰鬥' if percent is None else '%d%%' % percent))
         if self.notice:
             parts.append(self.notice)
         text = '　'.join(parts)
@@ -1147,15 +1296,16 @@ def main():
     ap.add_argument('--no-dialog', action='store_true', help='略過啟動對話框，直接用 config.ini')
     args = ap.parse_args()
     cfg = load_config()
-    for sec in ('connection', 'game', 'keys', 'reports', 'overlay'):
+    for sec in ('connection', 'game', 'keys', 'reports', 'auto_report', 'overlay'):
         if not cfg.has_section(sec):
             cfg.add_section(sec)
     if not args.no_dialog and not args.console:
         if not setup_dialog(cfg):
             return
         save_config(cfg)
-    if not cfg['connection'].get('server') or not cfg['connection'].get('room'):
-        print('請填寫伺服器網址與房號')
+    text = connection_problem(cfg['connection'].get('server', ''), cfg['connection'].get('room', ''))
+    if text:
+        print(text)
         return
     App(cfg, console=args.console).run()
 

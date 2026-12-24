@@ -63,9 +63,9 @@ def center(w):
     return w.winfo_rootx() + w.winfo_width() // 2, w.winfo_rooty() + w.winfo_height() // 2
 
 
-def make_app(slot, sent):
+def make_app(sent):
     cfg = wc.load_config()
-    cfg['connection'].update(room='TEST01', name='滄影', slot=slot)
+    cfg['connection'].update(room='TEST01', name='滄影')
     cfg['game']['game_dir'] = ''
     app = wc.App(cfg)
     app.connected = True
@@ -76,7 +76,73 @@ def make_app(slot, sent):
     return app
 
 
+def test_connection_fields():
+    good = 'https://warcomms.scc-cw.workers.dev'
+    for server in (good, good + '/', good + '/panel', 'warcomms.scc-cw.workers.dev', ' %s ' % good):
+        assert wc.clean_server(server) == good, server
+    assert wc.connection_problem(good, 'CLAN01') == ''
+    for server, room in ((good, ''), (good, '窩窩屎'), (good, 'AB'), (good, 'CLAN 01'), ('', 'CLAN01'), ('bad', 'CLAN01')):
+        assert wc.connection_problem(server, room), (server, room)
+
+
+def test_network_problem():
+    """真的連到各種壞掉的伺服器，確認說明文字對得上原因。"""
+    import socket
+    import threading
+    closed = socket.socket()
+    closed.bind(('127.0.0.1', 0))
+    port = closed.getsockname()[1]
+    closed.close()
+    hangup = socket.create_server(('127.0.0.1', 0))
+    threading.Thread(target=lambda: hangup.accept()[0].close(), daemon=True).start()
+    for server, word in (('https://no-such-host.invalid', '查不到 no-such-host.invalid'),
+                         ('http://localhost:%d' % port, '連線被中斷'),
+                         ('https://localhost:%d' % hangup.getsockname()[1], '連線被中斷')):
+        while not wc.events.empty():
+            wc.events.get()
+        link = wc.Link(server, 'TEST01', '', '滄影')
+        link.start()
+        text = ''
+        while not text:
+            kind, data = wc.events.get(timeout=15)
+            text = data if kind == 'conn_error' else ''
+        link._stop = True
+        print(text)
+        assert word in text, (server, text)
+    import ssl
+    assert '憑證' in wc.network_problem(ssl.SSLCertVerificationError(1, 'x'), 'https://a.b')
+    assert '逾時' in wc.network_problem(TimeoutError(), 'https://a.b')
+    import certifi
+    assert certifi.where() and wc.ssl_context().verify_mode == ssl.CERT_REQUIRED
+    while not wc.events.empty():
+        wc.events.get()
+
+
+def test_report_migration():
+    """舊的預設回報換成新的 7 則，自己改過的保留，之後不再重填。"""
+    new = ['我要推進，請求許可 | request', '我想開雷達，請求許可 | request', '我閒置了，請求指令 | request',
+           '我被集火 | danger', '我被長亮 | danger', '收到，滄影 | status', '撤退 | status']
+    folder = tempfile.mkdtemp()
+
+    def load(rows):
+        wc.CONFIG_PATH = os.path.join(folder, 'config.ini')
+        with open(wc.CONFIG_PATH, 'w', encoding='utf-8') as f:
+            f.write('[reports]\n' + ''.join('%s = %s\n' % row for row in rows))
+        return dict(wc.load_config()['reports'])
+
+    keys = ['ctrl+numpad%d' % n for n in range(1, 8)]
+    assert load(wc.OLD_REPORTS.items()) == dict(zip(keys, new))
+    mine = dict(wc.OLD_REPORTS, **{'ctrl+numpad2': '自訂 | info', 'ctrl+f5': '另一則 | info'})
+    assert load(mine.items()) == dict(zip(keys, new), **{'ctrl+numpad2': '自訂 | info', 'ctrl+f5': '另一則 | info'})
+    assert load([('ctrl+numpad1', new[0])]) == {'ctrl+numpad1': new[0]}
+    os.remove(wc.CONFIG_PATH)
+    assert [v for v in wc.load_config()['reports'].values()] == new
+
+
 def main():
+    test_connection_fields()
+    test_network_problem()
+    test_report_migration()
     out = sys.argv[1] if len(sys.argv) > 1 else None
     if out:
         os.makedirs(out, exist_ok=True)
@@ -94,7 +160,7 @@ def main():
     try:
         time.sleep(2)
         sent = []
-        app = make_app('DD1', sent)
+        app = make_app(sent)
         spin(app, 0.8)
         panel = app.overlay.panel
         if wc.IS_WIN:
@@ -103,11 +169,11 @@ def main():
             assert os.path.getsize(clicks_file) == 1, '按鈕以外的地方應該穿透到遊戲'
         assert (panel.win.winfo_rootx(), panel.win.winfo_rooty()) == panel.pos, '按鈕沒有放在設定的位置'
         before = foreground()
-        x, y = center(panel.rows['需要支援'][1])
+        x, y = center(panel.rows['我閒置了，請求指令'][1])
         click(app, x, y)
         click(app, x, y)
         spin(app, 0.4)
-        assert [m['text'] for m in sent] == ['需要支援'], sent
+        assert [m['text'] for m in sent] == ['我閒置了，請求指令'], sent
         assert foreground() == before, '點按鈕後遊戲失去焦點'
         shot('buttons')
         if wc.IS_WIN:
@@ -116,13 +182,13 @@ def main():
             assert img.getpixel((int(app.overlay.sw * 0.7), int(app.overlay.sh * 0.5))) == GAME_COLOR, '疊加層沒有透明'
             assert img.getpixel((panel.pos[0] + 1, panel.pos[1] + 1)) != GAME_COLOR, '按鈕沒有顯示'
         spin(app, 1.2)
-        assert panel.rows['需要支援'][2].cget('text') == 'Ctrl+數字鍵3'
+        assert panel.rows['我閒置了，請求指令'][2].cget('text') == 'Ctrl+數字鍵3'
 
         # 收合後只剩標題，快捷鍵回報的結果改顯示在標題
         click(app, *center(panel.header))
         spin(app, 0.3)
         assert panel.collapsed and panel.win.winfo_height() < 60
-        app.on_hotkey('report', ('我已就位', 'status'))
+        app.on_hotkey('report', ('撤退', 'status'))
         spin(app, 0.2)
         assert '已送出' in panel.header.cget('text')
         shot('buttons_collapsed')
@@ -132,12 +198,15 @@ def main():
         app.on_hotkey('layout', None)
         spin(app, 0.3)
         n = len(sent)
-        click(app, *center(panel.rows['需要支援'][1]))
+        click(app, *center(panel.rows['我閒置了，請求指令'][1]))
         spin(app, 0.2)
         shot('buttons_layout')
         assert len(sent) == n
         app.on_hotkey('layout', None)
         assert 'buttons_pos' in open(wc.CONFIG_PATH, encoding='utf-8').read()
+        wc.events.put(('hp', 58))   # 自動血量回報
+        spin(app, 0.2)
+        assert (sent[-1]['text'], sent[-1]['kind']) == ('我血剩 58%', 'hp'), sent[-1]
         # 隱藏再顯示（切出再切回遊戲）後仍不搶焦點
         app.overlay.set_visible(False)
         spin(app, 0.2)
@@ -151,15 +220,19 @@ def main():
         assert not panel.collapsed and foreground() == before
         app.overlay.root.destroy()
 
-        app = make_app('DD1', [])
+        app = make_app([])
         app.on_message({'type': 'roster', 'members': [{}, {}, {}]})
         for name, slot, grid, text, kind in [
-                ('小明', 'BB1', None, '我已就位', 'status'), ('滄影', 'DD1', 'D5', '前方發現 DD', 'enemy'),
-                ('阿海', 'CA2', None, '需要支援', 'help'), ('滄影', 'DD1', 'D6', '我被雷達了', 'danger')]:
+                ('小明', 'BB1', None, '撤退', 'status'), ('滄影', 'DD1', 'D5', '收到，滄影', 'status'),
+                ('阿海', 'CA2', None, '我閒置了，請求指令', 'request'), ('滄影', 'DD1', 'D6', '我被集火', 'danger'),
+                ('阿海', 'CA2', None, '我血剩 38%', 'hp')]:
             app.on_message({'type': 'report', 'name': name, 'slot': slot, 'grid': grid, 'text': text, 'kind': kind})
         spin(app, 0.8)
         rows = app.overlay.report_rows
         assert rows[-1][1].winfo_rooty() < rows[0][1].winfo_rooty(), '新的回報應該在最上面'
+        colors = {row[2][1].cget('text').split('　')[1]: row[2][1].cget('bg') for row in rows}
+        assert colors['我閒置了，請求指令'] == wc.BOXES['request'][0] and colors['我血剩 38%'] == wc.BOXES['hp'][0]
+        assert colors['我被集火'] == app.overlay.TRANSPARENT, '一般回報沒有底色'
         shot('reports')
         app.on_hotkey('layout', None)
         spin(app, 0.3)
