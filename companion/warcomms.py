@@ -22,6 +22,8 @@ import os
 import queue
 import re
 import sys
+import socket
+import ssl
 import threading
 import time
 
@@ -39,7 +41,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.8.0'
+VERSION = '0.8.1'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -343,6 +345,34 @@ def connection_problem(server, room):
     return ''
 
 
+def ssl_context():
+    """系統憑證再加上內建的 certifi：有些 Windows 缺少根憑證，只靠系統的會連不上。"""
+    context = ssl.create_default_context()
+    try:
+        import certifi
+        context.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass
+    return context
+
+
+def network_problem(error, server):
+    """沒有連到雲端時，依錯誤種類說明原因。"""
+    host = server.split('://')[-1]
+    if isinstance(error, (socket.gaierror, websocket.WebSocketAddressException)):
+        reason = '查不到 %s，請檢查網路，或把 DNS 改成 1.1.1.1' % host
+    elif isinstance(error, ssl.SSLCertVerificationError):
+        reason = '安全憑證驗證失敗，請檢查電腦日期時間，或防毒軟體的 HTTPS 掃描'
+    elif isinstance(error, (TimeoutError, websocket.WebSocketTimeoutException)):
+        reason = '連線逾時，請檢查網路、防火牆或 VPN'
+    elif isinstance(error, (ConnectionError, ssl.SSLError, websocket.WebSocketConnectionClosedException)):
+        reason = '連線被中斷，請檢查防毒軟體、防火牆或 VPN'
+    else:
+        reason = '請檢查網路'
+    code = getattr(error, 'winerror', None) or getattr(error, 'errno', None)
+    return '連不上雲端：%s（%s%s），稍後自動重試' % (reason, type(error).__name__, ' %s' % code if code else '')
+
+
 class Link:
     def __init__(self, server, room, key, name):
         server = clean_server(server)
@@ -353,6 +383,7 @@ class Link:
             base = 'ws://' + base[7:]
         from urllib.parse import urlencode
         q = urlencode({'key': key, 'name': name})
+        self.server = server
         self.url = '%s/ws/%s?%s' % (base, room.upper(), q)
         self.room, self.key = room.upper(), key
         self.name = name
@@ -365,6 +396,7 @@ class Link:
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
+        sslopt = {'context': ssl_context()}
         while not self._stop:
             self.ws = websocket.WebSocketApp(
                 self.url,
@@ -372,7 +404,7 @@ class Link:
                 on_message=self._on_message,
                 on_close=self._on_close,
                 on_error=self._on_error)
-            self.ws.run_forever(ping_interval=20, ping_timeout=10)
+            self.ws.run_forever(ping_interval=20, ping_timeout=10, sslopt=sslopt)
             self.connected = False
             events.put(('conn', False))
             if self._stop:
@@ -398,7 +430,7 @@ class Link:
         elif code:
             events.put(('conn_error', '雲端暫時無法使用（代碼 %s），稍後自動重試' % code))
         else:
-            events.put(('conn_error', '連不上雲端，請檢查網路，稍後自動重試'))
+            events.put(('conn_error', network_problem(error, self.server)))
 
     def _on_message(self, ws, raw):
         try:

@@ -85,6 +85,39 @@ def test_connection_fields():
         assert wc.connection_problem(server, room), (server, room)
 
 
+def test_network_problem():
+    """真的連到各種壞掉的伺服器，確認說明文字對得上原因。"""
+    import socket
+    import threading
+    closed = socket.socket()
+    closed.bind(('127.0.0.1', 0))
+    port = closed.getsockname()[1]
+    closed.close()
+    hangup = socket.create_server(('127.0.0.1', 0))
+    threading.Thread(target=lambda: hangup.accept()[0].close(), daemon=True).start()
+    for server, word in (('https://no-such-host.invalid', '查不到 no-such-host.invalid'),
+                         ('http://localhost:%d' % port, '連線被中斷'),
+                         ('https://localhost:%d' % hangup.getsockname()[1], '連線被中斷')):
+        while not wc.events.empty():
+            wc.events.get()
+        link = wc.Link(server, 'TEST01', '', '滄影')
+        link.start()
+        text = ''
+        while not text:
+            kind, data = wc.events.get(timeout=15)
+            text = data if kind == 'conn_error' else ''
+        link._stop = True
+        print(text)
+        assert word in text, (server, text)
+    import ssl
+    assert '憑證' in wc.network_problem(ssl.SSLCertVerificationError(1, 'x'), 'https://a.b')
+    assert '逾時' in wc.network_problem(TimeoutError(), 'https://a.b')
+    import certifi
+    assert certifi.where() and wc.ssl_context().verify_mode == ssl.CERT_REQUIRED
+    while not wc.events.empty():
+        wc.events.get()
+
+
 def test_report_migration():
     """舊的預設回報換成新的 7 則，自己改過的保留，之後不再重填。"""
     new = ['我要推進，請求許可 | request', '我想開雷達，請求許可 | request', '我閒置了，請求指令 | request',
@@ -108,6 +141,7 @@ def test_report_migration():
 
 def main():
     test_connection_fields()
+    test_network_problem()
     test_report_migration()
     out = sys.argv[1] if len(sys.argv) > 1 else None
     if out:
