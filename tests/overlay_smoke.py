@@ -85,8 +85,30 @@ def test_connection_fields():
         assert wc.connection_problem(server, room), (server, room)
 
 
+def test_report_migration():
+    """舊的預設回報換成新的 7 則，自己改過的保留，之後不再重填。"""
+    new = ['我要推進，請求許可 | request', '我想開雷達，請求許可 | request', '我閒置了，請求指令 | request',
+           '我被集火 | danger', '我被長亮 | danger', '收到，滄影 | status', '撤退 | status']
+    folder = tempfile.mkdtemp()
+
+    def load(rows):
+        wc.CONFIG_PATH = os.path.join(folder, 'config.ini')
+        with open(wc.CONFIG_PATH, 'w', encoding='utf-8') as f:
+            f.write('[reports]\n' + ''.join('%s = %s\n' % row for row in rows))
+        return dict(wc.load_config()['reports'])
+
+    keys = ['ctrl+numpad%d' % n for n in range(1, 8)]
+    assert load(wc.OLD_REPORTS.items()) == dict(zip(keys, new))
+    mine = dict(wc.OLD_REPORTS, **{'ctrl+numpad2': '自訂 | info', 'ctrl+f5': '另一則 | info'})
+    assert load(mine.items()) == dict(zip(keys, new), **{'ctrl+numpad2': '自訂 | info', 'ctrl+f5': '另一則 | info'})
+    assert load([('ctrl+numpad1', new[0])]) == {'ctrl+numpad1': new[0]}
+    os.remove(wc.CONFIG_PATH)
+    assert [v for v in wc.load_config()['reports'].values()] == new
+
+
 def main():
     test_connection_fields()
+    test_report_migration()
     out = sys.argv[1] if len(sys.argv) > 1 else None
     if out:
         os.makedirs(out, exist_ok=True)
@@ -113,11 +135,11 @@ def main():
             assert os.path.getsize(clicks_file) == 1, '按鈕以外的地方應該穿透到遊戲'
         assert (panel.win.winfo_rootx(), panel.win.winfo_rooty()) == panel.pos, '按鈕沒有放在設定的位置'
         before = foreground()
-        x, y = center(panel.rows['需要支援'][1])
+        x, y = center(panel.rows['我閒置了，請求指令'][1])
         click(app, x, y)
         click(app, x, y)
         spin(app, 0.4)
-        assert [m['text'] for m in sent] == ['需要支援'], sent
+        assert [m['text'] for m in sent] == ['我閒置了，請求指令'], sent
         assert foreground() == before, '點按鈕後遊戲失去焦點'
         shot('buttons')
         if wc.IS_WIN:
@@ -126,13 +148,13 @@ def main():
             assert img.getpixel((int(app.overlay.sw * 0.7), int(app.overlay.sh * 0.5))) == GAME_COLOR, '疊加層沒有透明'
             assert img.getpixel((panel.pos[0] + 1, panel.pos[1] + 1)) != GAME_COLOR, '按鈕沒有顯示'
         spin(app, 1.2)
-        assert panel.rows['需要支援'][2].cget('text') == 'Ctrl+數字鍵3'
+        assert panel.rows['我閒置了，請求指令'][2].cget('text') == 'Ctrl+數字鍵3'
 
         # 收合後只剩標題，快捷鍵回報的結果改顯示在標題
         click(app, *center(panel.header))
         spin(app, 0.3)
         assert panel.collapsed and panel.win.winfo_height() < 60
-        app.on_hotkey('report', ('我已就位', 'status'))
+        app.on_hotkey('report', ('撤退', 'status'))
         spin(app, 0.2)
         assert '已送出' in panel.header.cget('text')
         shot('buttons_collapsed')
@@ -142,7 +164,7 @@ def main():
         app.on_hotkey('layout', None)
         spin(app, 0.3)
         n = len(sent)
-        click(app, *center(panel.rows['需要支援'][1]))
+        click(app, *center(panel.rows['我閒置了，請求指令'][1]))
         spin(app, 0.2)
         shot('buttons_layout')
         assert len(sent) == n
@@ -167,13 +189,16 @@ def main():
         app = make_app([])
         app.on_message({'type': 'roster', 'members': [{}, {}, {}]})
         for name, slot, grid, text, kind in [
-                ('小明', 'BB1', None, '我已就位', 'status'), ('滄影', 'DD1', 'D5', '前方發現 DD', 'enemy'),
-                ('阿海', 'CA2', None, '需要支援', 'help'), ('滄影', 'DD1', 'D6', '我被雷達了', 'danger'),
+                ('小明', 'BB1', None, '撤退', 'status'), ('滄影', 'DD1', 'D5', '收到，滄影', 'status'),
+                ('阿海', 'CA2', None, '我閒置了，請求指令', 'request'), ('滄影', 'DD1', 'D6', '我被集火', 'danger'),
                 ('阿海', 'CA2', None, '我血剩 38%', 'hp')]:
             app.on_message({'type': 'report', 'name': name, 'slot': slot, 'grid': grid, 'text': text, 'kind': kind})
         spin(app, 0.8)
         rows = app.overlay.report_rows
         assert rows[-1][1].winfo_rooty() < rows[0][1].winfo_rooty(), '新的回報應該在最上面'
+        colors = {row[2][1].cget('text').split('　')[1]: row[2][1].cget('bg') for row in rows}
+        assert colors['我閒置了，請求指令'] == wc.BOXES['request'][0] and colors['我血剩 38%'] == wc.BOXES['hp'][0]
+        assert colors['我被集火'] == app.overlay.TRANSPARENT, '一般回報沒有底色'
         shot('reports')
         app.on_hotkey('layout', None)
         spin(app, 0.3)

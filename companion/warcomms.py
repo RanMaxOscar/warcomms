@@ -39,7 +39,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.7.0'
+VERSION = '0.8.0'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -70,17 +70,17 @@ layout = ctrl+alt+home
 [reports]
 ; 格式：快捷鍵 = 回報內容 | 類型
 ; 同時決定遊戲畫面上的回報按鈕：這裡有幾行就有幾顆按鈕，順序相同
-; 類型決定左側色條：danger（紅）、help（橘）、enemy（紫）、status（綠）、info（白）
+; 類型決定樣式：request（請求，橘底白字）；其餘只有左側色條不同：
+; danger（紅）、help（橘）、enemy（紫）、status（綠）、info（白）
 ; 可用按鍵：ctrl / alt / shift + numpad0-9、f1-f24、字母、數字、insert、home…
 ; 注意：避開遊戲本身用到的按鍵組合。
-ctrl+numpad1 = 我被雷達了 | danger
-ctrl+numpad2 = 我被偵測了 | danger
-ctrl+numpad3 = 需要支援 | help
-ctrl+numpad4 = 前方發現 DD | enemy
-ctrl+numpad5 = 前方發現 BB／CA | enemy
-ctrl+numpad6 = 我血量低，準備撤 | help
-ctrl+numpad7 = 我已就位 | status
-ctrl+numpad8 = 敵方開煙 | enemy
+ctrl+numpad1 = 我要推進，請求許可 | request
+ctrl+numpad2 = 我想開雷達，請求許可 | request
+ctrl+numpad3 = 我閒置了，請求指令 | request
+ctrl+numpad4 = 我被集火 | danger
+ctrl+numpad5 = 我被長亮 | danger
+ctrl+numpad6 = 收到，滄影 | status
+ctrl+numpad7 = 撤退 | status
 
 [auto_report]
 ; 自動回報自己的血量：從畫面左下角自己船隻的血條算出百分比，到達門檻時送出一則回報（yes / no）
@@ -117,6 +117,18 @@ hp_pos = 0.004,0.30
 show_hp_panel = off
 hp_font_size = 13
 '''
+
+# v0.7 以前的預設回報，升級時換成新的內容
+OLD_REPORTS = {
+    'ctrl+numpad1': '我被雷達了 | danger',
+    'ctrl+numpad2': '我被偵測了 | danger',
+    'ctrl+numpad3': '需要支援 | help',
+    'ctrl+numpad4': '前方發現 DD | enemy',
+    'ctrl+numpad5': '前方發現 BB／CA | enemy',
+    'ctrl+numpad6': '我血量低，準備撤 | help',
+    'ctrl+numpad7': '我已就位 | status',
+    'ctrl+numpad8': '敵方開煙 | enemy',
+}
 
 DEFAULT_SERVER = 'https://warcomms.scc-cw.workers.dev'
 
@@ -170,6 +182,13 @@ def load_config():
         elif sec == 'auto_report':
             for k, v in defaults[sec].items():
                 cfg[sec].setdefault(k, v)
+    # 舊的預設回報換成新的；使用者自己改過的那幾行保留
+    old = [k for k, v in cfg['reports'].items() if OLD_REPORTS.get(k) == v]
+    if old:
+        for k in old:
+            cfg.remove_option('reports', k)
+        custom = dict(cfg['reports'])
+        cfg['reports'] = {**defaults['reports'], **custom}
     if cfg.has_section('game'):
         gd = cfg['game'].get('game_dir', '')
         if not os.path.isdir(os.path.join(gd, 'bin')):
@@ -547,8 +566,9 @@ class GameWatcher:
 
 # ---------------------------------------------------------------- 疊加層
 
-HP_BOX = '#d32f2f'   # 自動血量回報的底色
-KIND_COLORS = {'hp': '#ffffff', 'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
+# 有底色的醒目回報：類型 → (底色, 快消失前的字色)，文字一律白色
+BOXES = {'hp': ('#d32f2f', '#f0b4b4'), 'request': ('#d9580a', '#f7cfb0')}
+KIND_COLORS = {'hp': '#ffffff', 'request': '#ff8a1f', 'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
 
 
 def kind_color(kind):
@@ -899,11 +919,12 @@ class Overlay:
     def add_report(self, meta, text, kind):
         """回報卡：左側類型色條、小字時間與位置、大字內容；新的在最上面。
 
-        一般回報是無底黃字；自動血量回報用紅底白字，一眼就能和其他訊息分開。"""
-        hp = kind == 'hp'
-        bg, fg = (HP_BOX, '#ffffff') if hp else (self.TRANSPARENT, self.color)
+        一般回報是無底黃字；自動血量是紅底白字、請求是橘底白字，一眼就能分開。"""
+        box = BOXES.get(kind)
+        bg, fg = (box[0], '#ffffff') if box else (self.TRANSPARENT, self.color)
+        dim = box[1] if box else '#8f7a35'
         row = self.tk.Frame(self.report_frame, bg=bg)
-        self.tk.Frame(row, bg=kind_color(kind), width=5).pack(side='left', fill='y')
+        self.tk.Frame(row, bg='#ffffff' if box else kind_color(kind), width=5).pack(side='left', fill='y')
         labels = [
             self.tk.Label(row, text=meta, fg=fg, bg=bg, anchor='w', padx=8, pady=0,
                           font=(self.font, max(self.report_font_size - 5, 9), 'bold')),
@@ -915,7 +936,7 @@ class Overlay:
         first = self.report_rows[-1][1] if self.report_rows else None
         row.pack(anchor='w', fill='x', pady=(0, 6), **({'before': first} if first else {}))
         self._drag_children(row)
-        self.report_rows.append((time.time(), row, labels))
+        self.report_rows.append((time.time(), row, labels, dim))
         while len(self.report_rows) > 8:
             self.report_rows.pop(0)[1].destroy()
 
@@ -935,15 +956,15 @@ class Overlay:
     def tick(self):
         now = time.time()
         keep = []
-        for t, row, labels in self.report_rows:
+        for t, row, labels, dim in self.report_rows:
             age = now - t
             if age > self.report_seconds:
                 row.destroy()
                 continue
             if age > self.report_seconds * 0.7:  # 快消失前先變暗，一眼分得出新舊
                 for lbl in labels:
-                    lbl.config(fg='#8f7a35' if lbl.cget('bg') != HP_BOX else '#f0b4b4')
-            keep.append((t, row, labels))
+                    lbl.config(fg=dim)
+            keep.append((t, row, labels, dim))
         self.report_rows = keep
 
 
@@ -973,7 +994,7 @@ def beep(kind='info'):
     def play():
         try:
             import winsound
-            winsound.Beep(880 if kind in ('danger', 'help', 'hp') else 660, 120)
+            winsound.Beep(880 if kind in ('danger', 'help', 'hp', 'request') else 660, 120)
         except Exception:
             pass  # 沒有音效裝置時不影響使用
     # Beep 會卡住呼叫端，放到背景執行緒避免連續回報時畫面停頓
@@ -1078,8 +1099,7 @@ class App:
             self.hp_watch = hpwatch.HpWatcher(
                 lambda: self.watcher.window, lambda percent: events.put(('hp', percent)),
                 thresholds=hpwatch.parse_thresholds(self.cfg['auto_report'].get('thresholds', '')),
-                scale=self.cfg['auto_report'].get('hp_scale', 'auto'),
-                snapshot_dir=os.path.join(HERE, '血量紀錄'))
+                scale=self.cfg['auto_report'].get('hp_scale', 'auto'))
             self.hp_watch.start()
         if self.console:
             threading.Thread(target=self._console_input, daemon=True).start()

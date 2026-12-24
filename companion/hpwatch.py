@@ -5,7 +5,6 @@
 填色的長度占整艘船的比例就是剩餘血量；
 不讀遊戲記憶體、不看敵方資訊，也不對遊戲做任何操作。影像只在本機處理。
 """
-import os
 import re
 import sys
 import threading
@@ -269,11 +268,11 @@ class HpWatcher:
     SCAN_INTERVAL = 1.0     # 還沒找到血條
     TRACK_INTERVAL = 0.3    # 戰鬥中
 
-    def __init__(self, get_window, on_report, thresholds=DEFAULT_THRESHOLDS, scale='auto', snapshot_dir=None,
+    def __init__(self, get_window, on_report, thresholds=DEFAULT_THRESHOLDS, scale='auto',
                  grabber_factory=ScreenGrabber):
         """get_window()：遊戲在前景時回傳視窗代碼，否則 None。"""
         self.get_window, self.on_report = get_window, on_report
-        self.snapshot_dir, self.grabber_factory = snapshot_dir, grabber_factory
+        self.grabber_factory = grabber_factory
         try:
             self.fixed_scale = float(scale)
         except ValueError:
@@ -327,7 +326,7 @@ class HpWatcher:
             self.tracker.pause(now)
             return
         searching = self.percent is None
-        frame = percent = None
+        percent = None
         confirmed = False
         # 還不在戰鬥中：逐一嘗試介面縮放，找到血條與數字都符合的那個
         for scale in (self.scales(rect[3]) if searching else [self.scale]):
@@ -342,25 +341,8 @@ class HpWatcher:
             percent, confirmed = reading.percent, reading.confirmed
             break
         report = self.tracker.update(now, percent, confirmed)
-        if report is not None or (searching and self.percent is not None):
-            self._snapshot(frame)
         if report is not None:
             self.on_report(report)
-
-    def _snapshot(self, frame):
-        """找到血條與回報時存下那一小塊畫面，方便事後核對判斷是否正確；只留最近 20 張。"""
-        if not self.snapshot_dir or frame is None:
-            return
-        try:
-            from PIL import Image
-            os.makedirs(self.snapshot_dir, exist_ok=True)
-            image = Image.frombytes('RGB', (frame.width, frame.height), frame.data, 'raw', 'BGRX')
-            image.save(os.path.join(self.snapshot_dir, '%s_%d%%.png' % (time.strftime('%Y%m%d-%H%M%S'), self.percent)))
-            names = sorted(n for n in os.listdir(self.snapshot_dir) if n.endswith('.png'))
-            for name in names[:-20]:
-                os.remove(os.path.join(self.snapshot_dir, name))
-        except Exception:
-            pass
 
 
 def parse_thresholds(text):
