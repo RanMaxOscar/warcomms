@@ -5,7 +5,7 @@
   - 判讀：兩張滿血、一張 23535/34150（68.9%，船上著火）的真實截圖，百分比誤差不超過 2；
     再用滿血圖模擬各種血量與介面縮放
   - 規則：進入門檻 ±5% 回報門檻值、不重複、短暫跳動與切出遊戲不誤報
-  - 觀戰：被擊沉後看到隊友的血條不回報，下一場恢復
+  - 觀戰：被擊沉後看到隊友的血條不回報，下一場恢復；隊友開同一艘船時也一樣
   - 擷取：把圖片顯示在螢幕上，真的從螢幕讀回來（Windows 用 GDI，Linux 用 Pillow）
 
 紅血的顏色取自遊戲其他介面的紅色，不是真實的紅血截圖。
@@ -74,8 +74,10 @@ class ImageGrabber:
 
 def play(grabber, frames, scale='auto'):
     """依序播放 [(畫面或 None=切出遊戲, 秒數)]，回傳 (回報清單, watcher)。"""
-    reports, state = [], {'window': 1}
-    watcher = hp.HpWatcher(lambda: state['window'], reports.append, scale=scale)
+    reports, doubts, state = [], [], {'window': 1}
+    watcher = hp.HpWatcher(lambda: state['window'], lambda p, unsure: (reports.append(p), doubts.append(unsure)),
+                           scale=scale)
+    watcher.doubts = doubts
     now = 100.0
     for image, seconds in frames:
         state['window'] = 1 if image else None
@@ -195,6 +197,64 @@ def test_watching():
     print('觀戰：通過')
 
 
+def test_same_ship():
+    """隊友和自己開同一艘船（可能不只一位）：畫面上只有血量不同。"""
+    full = (1920, 1080)
+    levels = (100, 88, 78, 72, 66, 60, 56, 50, 45, 40, 25, 12)
+    ca = {p: screen(damaged(fixture('hud_ca'), p), full) for p in levels}
+    sea = screen(Image.new('RGB', (480, 320), (60, 80, 100)), full)
+    empty = ca[100].copy()     # 自己沉沒：船名還在，血條全空、數字不是血量顏色
+    px = empty.load()
+    for y in range(790, 855):
+        for x in range(30, 470):
+            if hp.color_class(*px[x, y]):
+                px[x, y] = (50, 55, 60)
+    grab = ImageGrabber(sea)
+
+    def after(own, *frames):
+        """自己剩 own% 時被擊沉，之後的 (回報, 是否存疑, 是否認出在觀戰)。"""
+        start = [(ca[100], 5)] + ([(ca[own], 4)] if own < 100 else [])
+        skip = len(play(grab, start)[0])
+        got, watcher = play(grab, start + list(frames))
+        return got[skip:], watcher.doubts[skip:], watcher.tracker.dead
+
+    # 沉沒後血條全空：不管隊友剩多少血、輪流看幾位，都不能回報
+    for own in (100, 60, 25):
+        for gap in (1, 8, 40):
+            got, _, dead = after(own, (empty, gap), (ca[56], 5), (ca[50], 5), (ca[100], 5), (ca[72], 5), (ca[25], 5),
+                                 (ca[12], 5))
+            assert got == [] and dead, (own, gap, got)
+    # 沉沒後整個血條消失：血量差很多就認得出來；接近的至少要標成存疑，讓程式和隊友的回報核對
+    for own in (100, 60, 50):
+        for gap in (1, 3, 8, 20):
+            for mate in levels:
+                lower = [p for p in levels if p < mate]
+                got, doubts, dead = after(own, (sea, gap), (ca[mate], 5), *[(ca[p], 4) for p in lower[:4]])
+                assert all(doubts), (own, gap, mate, got, doubts)
+                if not own - 15 <= mate <= own + 12:
+                    assert got == [] and dead, (own, gap, mate, got)
+    # 核對後確定是隊友
+    watcher = play(grab, [(ca[100], 5), (sea, 3), (ca[100], 5)])[1]
+    assert watcher.tracker.unsure and watcher.percent is not None
+    watcher.sunk()
+    watcher.step(grab, 1000.0)
+    assert watcher.tracker.dead and watcher.percent is None
+    # 活著時血條沒有消失過，再大的傷害都立刻回報、不存疑
+    for p in (50, 25, 12):
+        got, doubts, dead = after(100, (ca[p], 4))
+        assert len(got) == 1 and doubts == [False] and not dead, (p, got, doubts)
+    # 被火光干擾（船名還在）時受到重傷，也要照樣回報
+    flash = ca[88].copy()
+    noise = Image.effect_noise((192, 41), 90)
+    flash.paste(Image.merge('RGB', (noise.point(lambda v: 255), noise, noise.point(lambda v: v // 4))), (30, 790))
+    got, doubts, dead = after(88, (flash, 2), (ca[50], 4))
+    assert got == [50] and doubts == [False] and not dead, (got, doubts)
+    # 下一場仍開同一艘船
+    got, _, dead = after(60, (empty, 5), (ca[50], 9), (sea, 60), (ca[100], 9), (ca[72], 4))
+    assert got == [75] and not dead, got
+    print('同名艦：通過')
+
+
 class PillowGrabber:
     def grab(self, x, y, w, h):
         from PIL import ImageGrab
@@ -223,7 +283,7 @@ def test_screen():
         window = 1
         grabber.client_rect = lambda _: (0, 0) + size
     reports = []
-    watcher = hp.HpWatcher(lambda: window, reports.append)
+    watcher = hp.HpWatcher(lambda: window, lambda percent, unsure: reports.append(percent))
     green = fixture('hud_ca')
     spent = []
     for image in (green, damaged(green, 65), damaged(green, 35), damaged(green, 8)):
@@ -249,4 +309,5 @@ if __name__ == '__main__':
     test_reading()
     test_rules()
     test_watching()
+    test_same_ship()
     test_screen()

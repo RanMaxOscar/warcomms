@@ -119,9 +119,8 @@ def test_network_problem():
 
 
 def test_report_migration():
-    """舊的預設回報換成新的 7 則，自己改過的保留，之後不再重填。"""
-    new = ['我要推進，請求許可 | request', '我想開雷達，請求許可 | request', '我閒置了，請求指令 | request',
-           '我被集火 | danger', '我被長亮 | danger', '收到，滄影 | status', '撤退 | status']
+    """舊的預設回報換成新的，自己改過的保留，之後不再重填。"""
+    new = ['我閒置了，請求指令 | request', '收到，滄影 | ack']
     folder = tempfile.mkdtemp()
 
     def load(rows):
@@ -130,10 +129,14 @@ def test_report_migration():
             f.write('[reports]\n' + ''.join('%s = %s\n' % row for row in rows))
         return dict(wc.load_config()['reports'])
 
-    keys = ['ctrl+numpad%d' % n for n in range(1, 8)]
-    assert load(wc.OLD_REPORTS.items()) == dict(zip(keys, new))
-    mine = dict(wc.OLD_REPORTS, **{'ctrl+numpad2': '自訂 | info', 'ctrl+f5': '另一則 | info'})
-    assert load(mine.items()) == dict(zip(keys, new), **{'ctrl+numpad2': '自訂 | info', 'ctrl+f5': '另一則 | info'})
+    fresh = dict(zip(['ctrl+numpad1', 'ctrl+numpad2'], new))
+    old = sorted(wc.OLD_REPORTS)
+    v7, v8 = [r for r in old if '雷達了' in r[1] or '開煙' in r[1]], [r for r in old if '許可' in r[1] or '滄影' in r[1]]
+    assert v7 and v8
+    for rows in (v7, v8):
+        assert load(rows) == fresh, rows
+        custom = {'ctrl+numpad2': '自訂 | info', 'ctrl+f5': '另一則 | info'}
+        assert load(dict(rows, **custom).items()) == dict(fresh, **custom)
     assert load([('ctrl+numpad1', new[0])]) == {'ctrl+numpad1': new[0]}
     os.remove(wc.CONFIG_PATH)
     assert [v for v in wc.load_config()['reports'].values()] == new
@@ -182,7 +185,7 @@ def main():
             assert img.getpixel((int(app.overlay.sw * 0.7), int(app.overlay.sh * 0.5))) == GAME_COLOR, '疊加層沒有透明'
             assert img.getpixel((panel.pos[0] + 1, panel.pos[1] + 1)) != GAME_COLOR, '按鈕沒有顯示'
         spin(app, 1.2)
-        assert panel.rows['我閒置了，請求指令'][2].cget('text') == 'Ctrl+數字鍵3'
+        assert panel.rows['我閒置了，請求指令'][2].cget('text') == 'Ctrl+數字鍵1'
 
         # 收合後只剩標題，快捷鍵回報的結果改顯示在標題
         click(app, *center(panel.header))
@@ -204,9 +207,31 @@ def main():
         assert len(sent) == n
         app.on_hotkey('layout', None)
         assert 'buttons_pos' in open(wc.CONFIG_PATH, encoding='utf-8').read()
-        wc.events.put(('hp', 58))   # 自動血量回報
+        wc.events.put(('hp', (58, False)))   # 自動血量回報
         spin(app, 0.2)
         assert (sent[-1]['text'], sent[-1]['kind']) == ('我血剩 58%', 'hp'), sent[-1]
+        # 存疑的回報（可能在觀戰開同一艘船的隊友）：隊友先後送出一樣的血量就不送，否則等一下照送
+        sunk = []
+        app.hp_watch = type('Watch', (), {'sunk': lambda self: sunk.append(1), 'percent': 50, 'failed': False})()
+        heard = {'type': 'report', 'name': '小明', 'kind': 'hp'}
+        n = len(sent)
+        app.on_message(dict(heard, text='我血剩 50%'))
+        wc.events.put(('hp', (50, True)))
+        spin(app, 0.3)
+        assert len(sent) == n and sunk == [1], '隊友剛送出一樣的血量'
+        wc.events.put(('hp', (25, True)))
+        spin(app, 0.5)
+        app.on_message(dict(heard, text='我血剩 25%'))
+        spin(app, 2)
+        assert len(sent) == n and sunk == [1, 1], '隊友稍後送出一樣的血量'
+        app.on_message(dict(heard, text='我血剩 75%'))
+        app.on_message(dict(heard, text='我血剩 25%', mine=True))
+        app.hp_heard = [h for h in app.hp_heard if h[1] == 75]
+        wc.events.put(('hp', (25, True)))
+        spin(app, 1)
+        assert len(sent) == n, '存疑時先等一下'
+        spin(app, 1.4)
+        assert [m['text'] for m in sent[n:]] == ['我血剩 25%'] and sunk == [1, 1], sent[n:]
         # 隱藏再顯示（切出再切回遊戲）後仍不搶焦點
         app.overlay.set_visible(False)
         spin(app, 0.2)
@@ -223,7 +248,7 @@ def main():
         app = make_app([])
         app.on_message({'type': 'roster', 'members': [{}, {}, {}]})
         for name, slot, grid, text, kind in [
-                ('小明', 'BB1', None, '撤退', 'status'), ('滄影', 'DD1', 'D5', '收到，滄影', 'status'),
+                ('小明', 'BB1', None, '撤退', 'status'), ('滄影', 'DD1', 'D5', '收到，滄影', 'ack'),
                 ('阿海', 'CA2', None, '我閒置了，請求指令', 'request'), ('滄影', 'DD1', 'D6', '我被集火', 'danger'),
                 ('阿海', 'CA2', None, '我血剩 38%', 'hp')]:
             app.on_message({'type': 'report', 'name': name, 'slot': slot, 'grid': grid, 'text': text, 'kind': kind})
@@ -232,6 +257,7 @@ def main():
         assert rows[-1][1].winfo_rooty() < rows[0][1].winfo_rooty(), '新的回報應該在最上面'
         colors = {row[2][1].cget('text').split('　')[1]: row[2][1].cget('bg') for row in rows}
         assert colors['我閒置了，請求指令'] == wc.BOXES['request'][0] and colors['我血剩 38%'] == wc.BOXES['hp'][0]
+        assert colors['收到，滄影'] == wc.BOXES['ack'][0]
         assert colors['我被集火'] == app.overlay.TRANSPARENT, '一般回報沒有底色'
         shot('reports')
         app.on_hotkey('layout', None)

@@ -41,7 +41,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.8.2'
+VERSION = '0.9.0'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -72,17 +72,12 @@ layout = ctrl+alt+home
 [reports]
 ; 格式：快捷鍵 = 回報內容 | 類型
 ; 同時決定遊戲畫面上的回報按鈕：這裡有幾行就有幾顆按鈕，順序相同
-; 類型決定樣式：request（請求，橘底白字）；其餘只有左側色條不同：
+; 類型決定樣式：request（請求，橘底白字）、ack（收到，綠底白字）；其餘只有左側色條不同：
 ; danger（紅）、help（橘）、enemy（紫）、status（綠）、info（白）
 ; 可用按鍵：ctrl / alt / shift + numpad0-9、f1-f24、字母、數字、insert、home…
 ; 注意：避開遊戲本身用到的按鍵組合。
-ctrl+numpad1 = 我要推進，請求許可 | request
-ctrl+numpad2 = 我想開雷達，請求許可 | request
-ctrl+numpad3 = 我閒置了，請求指令 | request
-ctrl+numpad4 = 我被集火 | danger
-ctrl+numpad5 = 我被長亮 | danger
-ctrl+numpad6 = 收到，滄影 | status
-ctrl+numpad7 = 撤退 | status
+ctrl+numpad1 = 我閒置了，請求指令 | request
+ctrl+numpad2 = 收到，滄影 | ack
 
 [auto_report]
 ; 自動回報自己的血量：從畫面左下角自己船隻的血條算出百分比，到達門檻時送出一則回報（yes / no）
@@ -120,16 +115,23 @@ show_hp_panel = off
 hp_font_size = 13
 '''
 
-# v0.7 以前的預設回報，升級時換成新的內容
+# 以前版本的預設回報，升級時換成新的內容
 OLD_REPORTS = {
-    'ctrl+numpad1': '我被雷達了 | danger',
-    'ctrl+numpad2': '我被偵測了 | danger',
-    'ctrl+numpad3': '需要支援 | help',
-    'ctrl+numpad4': '前方發現 DD | enemy',
-    'ctrl+numpad5': '前方發現 BB／CA | enemy',
-    'ctrl+numpad6': '我血量低，準備撤 | help',
-    'ctrl+numpad7': '我已就位 | status',
-    'ctrl+numpad8': '敵方開煙 | enemy',
+    ('ctrl+numpad1', '我被雷達了 | danger'),
+    ('ctrl+numpad2', '我被偵測了 | danger'),
+    ('ctrl+numpad3', '需要支援 | help'),
+    ('ctrl+numpad4', '前方發現 DD | enemy'),
+    ('ctrl+numpad5', '前方發現 BB／CA | enemy'),
+    ('ctrl+numpad6', '我血量低，準備撤 | help'),
+    ('ctrl+numpad7', '我已就位 | status'),
+    ('ctrl+numpad8', '敵方開煙 | enemy'),
+    ('ctrl+numpad1', '我要推進，請求許可 | request'),
+    ('ctrl+numpad2', '我想開雷達，請求許可 | request'),
+    ('ctrl+numpad3', '我閒置了，請求指令 | request'),
+    ('ctrl+numpad4', '我被集火 | danger'),
+    ('ctrl+numpad5', '我被長亮 | danger'),
+    ('ctrl+numpad6', '收到，滄影 | status'),
+    ('ctrl+numpad7', '撤退 | status'),
 }
 
 DEFAULT_SERVER = 'https://warcomms.scc-cw.workers.dev'
@@ -185,7 +187,7 @@ def load_config():
             for k, v in defaults[sec].items():
                 cfg[sec].setdefault(k, v)
     # 舊的預設回報換成新的；使用者自己改過的那幾行保留
-    old = [k for k, v in cfg['reports'].items() if OLD_REPORTS.get(k) == v]
+    old = [k for k, v in cfg['reports'].items() if (k, v) in OLD_REPORTS]
     if old:
         for k in old:
             cfg.remove_option('reports', k)
@@ -599,8 +601,8 @@ class GameWatcher:
 # ---------------------------------------------------------------- 疊加層
 
 # 有底色的醒目回報：類型 → (底色, 快消失前的字色)，文字一律白色
-BOXES = {'hp': ('#d32f2f', '#f0b4b4'), 'request': ('#d9580a', '#f7cfb0')}
-KIND_COLORS = {'hp': '#ffffff', 'request': '#ff8a1f', 'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
+BOXES = {'hp': ('#d32f2f', '#f0b4b4'), 'request': ('#d9580a', '#f7cfb0'), 'ack': ('#2e7d32', '#b9d8ba')}
+KIND_COLORS = {'hp': '#ffffff', 'request': '#ff8a1f', 'ack': '#22c55e', 'danger': '#ef4444', 'help': '#f59e0b', 'enemy': '#a855f7', 'status': '#22c55e'}
 
 
 def kind_color(kind):
@@ -951,7 +953,8 @@ class Overlay:
     def add_report(self, meta, text, kind):
         """回報卡：左側類型色條、小字時間與位置、大字內容；新的在最上面。
 
-        一般回報是無底黃字；自動血量是紅底白字、請求是橘底白字，一眼就能分開。"""
+        一般回報是無底黃字；自動血量是紅底白字、請求是橘底白字、
+        收到是綠底白字，一眼就能分開。"""
         box = BOXES.get(kind)
         bg, fg = (box[0], '#ffffff') if box else (self.TRANSPARENT, self.color)
         dim = box[1] if box else '#8f7a35'
@@ -1100,6 +1103,8 @@ class App:
                 text, _, kind = val.partition('|')
                 self.reports.append((hk, text.strip(), (kind.strip() or 'info')))
         self.hp_watch = None
+        self.hp_waiting = []   # 存疑的血量回報：(時間, 百分比)，等一下再和隊友的回報核對
+        self.hp_heard = []     # 隊友最近的血量回報：(時間, 百分比)
         auto = cfg['auto_report'] if cfg.has_section('auto_report') else {}
         self.hp_text = auto.get('text', '').strip() or '我血剩 {percent}%'
         self.auto_hp = is_on(auto.get('enabled', 'yes'))
@@ -1129,7 +1134,7 @@ class App:
         start_hotkeys(bindings)
         if self.auto_hp and hpwatch.SUPPORTED and not self.console:
             self.hp_watch = hpwatch.HpWatcher(
-                lambda: self.watcher.window, lambda percent: events.put(('hp', percent)),
+                lambda: self.watcher.window, lambda percent, unsure: events.put(('hp', (percent, unsure))),
                 thresholds=hpwatch.parse_thresholds(self.cfg['auto_report'].get('thresholds', '')),
                 scale=self.cfg['auto_report'].get('hp_scale', 'auto'))
             self.hp_watch.start()
@@ -1173,6 +1178,8 @@ class App:
                 events.put(('hotkey', ('report', (text, kind))))
 
     # ---- 事件處理 ----
+    HP_WAIT = 2.0
+
     def pump(self):
         while True:
             try:
@@ -1194,8 +1201,30 @@ class App:
             elif kind == 'hotkey':
                 self.on_hotkey(*data)
             elif kind == 'hp':
-                self.on_hotkey('report', (self.hp_text.replace('{percent}', str(data)), 'hp'))
+                percent, unsure = data
+                if unsure:
+                    self.hp_waiting.append((time.monotonic(), percent))
+                else:
+                    self.report_hp(percent)
+        self.check_hp()
         self.refresh_status()
+
+    def report_hp(self, percent):
+        self.on_hotkey('report', (self.hp_text.replace('{percent}', str(percent)), 'hp'))
+
+    def check_hp(self):
+        """存疑的回報先等 HP_WAIT 秒：隊友也在這時送出一樣的血量，就表示我正在觀戰那位隊友，不送出。"""
+        now = time.monotonic()
+        self.hp_heard = [h for h in self.hp_heard if now - h[0] <= 10]
+        waiting, self.hp_waiting = self.hp_waiting, []
+        for asked, percent in waiting:
+            if any(t >= asked - 4 and abs(p - percent) <= 3 for t, p in self.hp_heard):
+                if self.hp_watch:
+                    self.hp_watch.sunk()
+            elif now - asked < self.HP_WAIT:
+                self.hp_waiting.append((asked, percent))
+            else:
+                self.report_hp(percent)
 
     def on_message(self, m):
         t = m.get('type')
@@ -1204,6 +1233,9 @@ class App:
             self.ui_report(meta, '%s　%s' % (m.get('name') or '?', m.get('text', '')), m.get('kind'))
             if not m.get('mine'):  # 自己送出的已有「✓ 已送出」提示，不再出聲
                 beep(m.get('kind'))
+                numbers = re.findall(r'\d+', m.get('text', '')) if m.get('kind') == 'hp' else []
+                if numbers:
+                    self.hp_heard.append((time.monotonic(), int(numbers[-1])))
         elif t == 'roster':
             self.members = len(m.get('members') or [])
         elif t == 'error':
