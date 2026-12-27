@@ -203,7 +203,7 @@ class PillowGrabber:
 
 
 def test_screen():
-    """真的從螢幕擷取：全螢幕視窗依序顯示滿血、69%、35%、8%。"""
+    """真的從螢幕擷取：全螢幕視窗依序顯示滿血、65%、35%、8%。"""
     import tkinter as tk
     import io
     grabber = hp.ScreenGrabber() if hp.SUPPORTED else PillowGrabber()
@@ -226,7 +226,7 @@ def test_screen():
     watcher = hp.HpWatcher(lambda: window, reports.append)
     green = fixture('hud_ca')
     spent = []
-    for image in (green, damaged(green, 69), damaged(green, 35), damaged(green, 8)):
+    for image in (green, damaged(green, 65), damaged(green, 35), damaged(green, 8)):
         png = io.BytesIO()
         screen(image, size).save(png, 'PNG')
         photo = tk.PhotoImage(data=png.getvalue())
@@ -241,7 +241,7 @@ def test_screen():
     root.destroy()
     print('單次擷取＋判斷：平均 %.0f ms、最久 %.0f ms' % (1000 * sum(spent) / len(spent), 1000 * max(spent)))
     print('回報：', reports)
-    assert len(reports) == 3 and all(abs(a - b) <= 1 for a, b in zip(reports, (69, 35, 8))), reports
+    assert len(reports) == 3 and all(abs(a - b) <= 1 for a, b in zip(reports, (65, 35, 8))), reports
     print('螢幕擷取：通過')
 
 
