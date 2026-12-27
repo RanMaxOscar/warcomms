@@ -5,6 +5,7 @@
   - 判讀：兩張滿血、一張 23535/34150（68.9%，船上著火）的真實截圖，百分比誤差不超過 2；
     再用滿血圖模擬各種血量與介面縮放
   - 規則：進入門檻 ±5% 回報門檻值、不重複、短暫跳動與切出遊戲不誤報
+  - 觀戰：被擊沉後看到隊友的血條不回報，下一場恢復
   - 擷取：把圖片顯示在螢幕上，真的從螢幕讀回來（Windows 用 GDI，Linux 用 Pillow）
 
 紅血的顏色取自遊戲其他介面的紅色，不是真實的紅血截圖。
@@ -110,7 +111,8 @@ def test_reading():
 
 def test_rules():
     base, full = fixture('hud_ca'), (1920, 1080)
-    ship = {p: screen(damaged(base, p), full) for p in (100, 90, 87, 82, 78, 72, 62, 53, 47, 28, 22, 12)}
+    heal = [(p, 1) for p in range(48, 100, 6)]   # 補血是慢慢增加的
+    ship = {p: screen(damaged(base, p), full) for p in (100, 90, 87, 85, 82, 78, 72, 62, 53, 47, 28, 22, 12, *range(48, 100, 6))}
     sea = screen(Image.new('RGB', (480, 320), (60, 80, 100)), full)
     fire = sea.copy()   # 火光、夕陽：鮮豔但顏色很雜
     noise = Image.effect_noise((480, 320), 90)
@@ -138,14 +140,59 @@ def test_rules():
     assert run((100, 5), (fire, 3), (100, 3))[0] == [], '火光蓋住血條不該誤報'
     assert run((100, 5), (47, 0.5), (100, 3))[0] == [], '瞬間誤讀不該回報'
     assert run((100, 5), (78, 4), (82, 40), (78, 4))[0] == [75], '在範圍邊緣來回不重複'
-    assert run((100, 5), (47, 4), (78, 40), (72, 4))[0] == [50], '補血往上經過範圍不回報'
-    assert run((100, 5), (72, 4), (90, 4), (72, 4))[0] == [75], '30 秒內不重複'
-    assert run((100, 5), (72, 4), (90, 40), (72, 4))[0] == [75, 75], '補血後再掉下來要重新回報'
+    assert run((100, 5), (47, 4), *heal[:6], (78, 40), (72, 4))[0] == [50], '補血往上經過範圍不回報'
+    assert run((100, 5), (72, 4), *heal[4:], (90, 4), (72, 4))[0] == [75], '30 秒內不重複'
+    assert run((100, 5), (72, 4), *heal[4:], (90, 40), (72, 4))[0] == [75, 75], '補血後再掉下來要重新回報'
     assert run((100, 5), (72, 4), (None, 60), (72, 4))[0] == [75], '切出再切回不重複回報'
-    assert run((100, 5), (72, 4), (sea, 10), (100, 5), (72, 4))[0] == [75, 75], '下一場重新開始'
+    assert run((100, 5), (72, 4), (sea, 60), (100, 5), (72, 4))[0] == [75, 75], '下一場重新開始'
     assert hp.parse_thresholds('75、50, 25%') == [75, 50, 25]
     assert hp.parse_thresholds('abc') == [75, 50, 25]
     print('規則：通過')
+
+
+def test_watching():
+    """被擊沉後觀戰隊友：不管隊友剩多少血都不能回報，下一場要恢復。"""
+    full = (1920, 1080)
+    levels = (100, 88, 78, 72, 60, 50, 40, 25, 12)
+    ca, dd = [{p: screen(damaged(fixture(n), p), full) for p in levels} for n in ('hud_ca', 'hud_dd')]
+    # 同樣長度、只有船名不同的隊友：保留側影與血量，把船名換掉
+    alike = {}
+    for p, image in ca.items():
+        alike[p] = image.copy()
+        alike[p].paste(image.crop((50, 837, 180, 853)).transpose(Image.FLIP_LEFT_RIGHT), (50, 837))
+    sea = screen(Image.new('RGB', (480, 320), (60, 80, 100)), full)
+    fall = lambda ship: [(ship[p], 5) for p in (88, 78, 50, 25, 12)]   # noqa: E731
+    grab = ImageGrabber(sea)
+
+    for label, mate in (('不同艦', dd), ('長度相同的艦', alike)):
+        for gap in (0, 1, 4, 8, 20):     # 沉沒到切換觀戰之間看不到血條的秒數
+            wait = [(sea, gap)] if gap else []
+            for own in (100, 60):
+                before = [] if own == 100 else [60]
+                got, watcher = play(grab, [(ca[100], 5)] + ([(ca[60], 4)] if own == 60 else []) + wait + fall(mate))
+                assert len(got) == len(before) and watcher.tracker.dead, (label, gap, own, got)
+    # 依序觀戰好幾個人，中間還切出遊戲
+    got, _ = play(grab, [(ca[100], 5), (ca[50], 4), (sea, 3), (dd[100], 9), (dd[50], 9), (None, 20),
+                         (alike[72], 9), (alike[25], 9), (sea, 2), (dd[25], 9)])
+    assert got == [50], got
+    # 同一艘艦的隊友：血量比自己多就認得出來
+    got, _ = play(grab, [(ca[100], 5), (ca[25], 4), (sea, 3)] + fall(ca))
+    assert got == [25], got
+    got, _ = play(grab, [(ca[100], 5), (ca[50], 4)] + fall(ca))
+    assert got == [50], got
+    # 下一場：同一艘或換船都要恢復
+    for mine in (ca, dd):
+        got, watcher = play(grab, [(ca[100], 5), (ca[50], 4), (sea, 3), (dd[72], 20), (dd[25], 20), (sea, 60),
+                                   (mine[100], 20), (mine[72], 4)])
+        assert got == [50, 75] and not watcher.tracker.dead, got
+    got, _ = play(grab, [(ca[100], 5), (ca[50], 4), (None, 90), (ca[100], 9), (ca[72], 4)])
+    assert got == [50, 75], ('切出遊戲期間換場', got)
+    # 自己還活著：血條被擋住一陣子、切出遊戲，之後仍要回報
+    got, _ = play(grab, [(ca[100], 5), (sea, 9), (ca[88], 4), (ca[78], 4)])
+    assert got == [75], got
+    got, _ = play(grab, [(ca[100], 5), (None, 20), (ca[78], 4), (None, 9), (ca[50], 4)])
+    assert got == [75, 50], got
+    print('觀戰：通過')
 
 
 class PillowGrabber:
@@ -156,7 +203,7 @@ class PillowGrabber:
 
 
 def test_screen():
-    """真的從螢幕擷取：全螢幕視窗依序顯示滿血、真實的 69%、35%、8%。"""
+    """真的從螢幕擷取：全螢幕視窗依序顯示滿血、69%、35%、8%。"""
     import tkinter as tk
     import io
     grabber = hp.ScreenGrabber() if hp.SUPPORTED else PillowGrabber()
@@ -179,7 +226,7 @@ def test_screen():
     watcher = hp.HpWatcher(lambda: window, reports.append)
     green = fixture('hud_ca')
     spent = []
-    for image in (green, fixture('hud_yellow_fire'), damaged(green, 35), damaged(green, 8)):
+    for image in (green, damaged(green, 69), damaged(green, 35), damaged(green, 8)):
         png = io.BytesIO()
         screen(image, size).save(png, 'PNG')
         photo = tk.PhotoImage(data=png.getvalue())
@@ -201,4 +248,5 @@ def test_screen():
 if __name__ == '__main__':
     test_reading()
     test_rules()
+    test_watching()
     test_screen()

@@ -18,6 +18,7 @@ SILHOUETTE = (30, 290, 222, 249)   # 船隻側影
 HULL = (30, 267, 222, 250)         # 側影的船身部分，用來找船尾
 KEEL = (30, 259, 222, 250)         # 船身最下緣，著火等圖示不會蓋到，用來找填色的盡頭
 CENTER = 124.5                     # 每艘船的側影都以這裡為中心左右對稱擺放
+NAME = (48, 243, 200, 229)          # 側影下方的船名（白字）；被擊沉後觀戰隊友時會換成隊友的船
 DIGITS = (110, 243, 460, 229)      # 側影下方的目前血量數字
 
 
@@ -136,17 +137,60 @@ def read_hp(frame, scale):
     return Reading(percent, stern, confirmed)
 
 
+def read_name(frame, scale):
+    """船名白字的像素位置。"""
+    left, top, right, bottom = _box(NAME, scale)
+    data, found = frame.data, set()
+    for y in range(max(top, 0), min(bottom, frame.height)):
+        for x in range(max(left, 0), min(right, frame.width)):
+            i = (y * frame.width + x) * 4
+            b, g, r = data[i], data[i + 1], data[i + 2]
+            if min(r, g, b) >= 200 and max(r, g, b) - min(r, g, b) <= 30:
+                found.add((x, y))
+    return found
+
+
+class ShipName:
+    """記住自己的船名長什麼樣子（不辨識文字），用來分辨畫面上是不是別人的船。
+
+    白浪、雲也是白的，所以連看幾次，只留下每次都亮著的像素。"""
+    SAMPLES = 20
+
+    def __init__(self, pixels, scale):
+        self.pixels, self.scale, self.seen = pixels, scale, 1
+
+    def learn(self, pixels):
+        if self.seen < self.SAMPLES:
+            self.pixels, self.seen = self.pixels & pixels, self.seen + 1
+
+    def matches(self, pixels, scale):
+        """True 同一艘、False 不同、None 看不出來。"""
+        if len(self.pixels) < 40 * self.scale * self.scale:
+            return None
+        if abs(scale - self.scale) > 0.02:
+            return False
+        return len(self.pixels & pixels) >= 0.75 * len(self.pixels)
+
+
 class HpTracker:
     """把每次讀到的百分比變成「該不該回報」。
 
     血量掉進「門檻 ± BAND」就回報門檻值，例如 70%～80% 都回報 75%；
     一次重傷直接跳過某個範圍時，改報當下的實際百分比，免得完全沒有通知。
-    每個範圍只回報一次，要補血離開範圍一截之後再掉下來才會重新回報。"""
+    每個範圍只回報一次，要補血離開範圍一截之後再掉下來才會重新回報。
+
+    被擊沉後，遊戲會在同一個位置顯示觀戰中隊友的血條。看到別艘船，或血量突然
+    變多（同型艦的隊友），就當成自己已被擊沉，停止回報直到下一場開始。"""
     BAND = 5
     STABLE = 0.6    # 掉進範圍後維持這麼久才算數，濾掉瞬間誤讀
     ADOPT = 1.2     # 剛找到血條時的確認時間
     GONE = 5.0
     COOLDOWN = 30.0
+    JUMP = 8            # 一瞬間增加超過這麼多，不可能是補血
+    HEAL = 0.6          # 看不到的期間，每秒最多補血多少
+    NEXT_SAME = 30.0    # 血條消失這麼久後又出現滿血，才當成下一場（同一艘船）
+    NEXT_OTHER = 45.0   # 換了船時要更久，免得把滿血的隊友當成自己
+    FULL = 95
     REARM = 5       # 補血到「門檻 + BAND + REARM」以上才重新啟用
 
     def __init__(self, thresholds=DEFAULT_THRESHOLDS):
@@ -154,35 +198,78 @@ class HpTracker:
         self.reset()
 
     def reset(self):
-        self.percent = None       # None 表示不在戰鬥中
-        self._seen_since = None
-        self._below_since = None
+        self.percent = None       # None 表示沒有在追蹤自己的血量
+        self.battle = 0           # 第幾場，換場時加一
+        self.dead = False         # 已被擊沉（正在觀戰）
+        self._last = None         # 看不到血條前的血量
+        self._recent = []         # 最近 2 秒的 (時間, 血量)
+        self._seen_since = self._below_since = self._other_since = None
         self._last_seen = None
+        self._bar_seen = None     # 最後一次看到血條的時間，不論是誰的
+        self._gap = (0, 0)        # 最近一次長時間沒有血條：(多久, 何時結束)
         self._fired = {}          # 已回報的門檻 → 時間
 
     def pause(self, now):
         """遊戲不在前景時看不到血條，保留目前狀態。"""
         self._last_seen = now
-        self._seen_since = self._below_since = None
+        self._seen_since = self._below_since = self._other_since = None
 
-    def update(self, now, percent, confirmed):
-        """回傳需要回報的百分比，或 None。"""
+    def watching(self, now):
+        """正在觀戰隊友。"""
+        return self.dead and self._bar_seen is not None and now - self._bar_seen < self.GONE
+
+    def _stop(self, dead):
+        self._last, self.percent, self.dead = self.percent, None, dead
+        self._seen_since = self._below_since = self._other_since = None
+
+    def _find(self, now, percent, own):
+        """沒有在追蹤時看到血條：回傳是否為自己的。"""
+        if self._seen_since is None:
+            self._seen_since = now
+        if now - self._seen_since < self.ADOPT:
+            return False
+        gap, ended = self._gap
+        fresh = percent >= self.FULL and now - ended < 10 and gap >= (self.NEXT_SAME if own else self.NEXT_OTHER)
+        if self.battle == 0 or fresh:
+            self.battle += 1
+            # 已經到達的門檻不補報，避免中途開啟程式時誤報
+            self._fired = {t: now for t in self._reached(percent)}
+        elif self.dead:
+            return False
+        elif not own or not self._last - 15 <= percent <= self._last + self.JUMP:
+            self.dead = True
+            return False
+        # 其餘是自己的血條被火光等擋住一陣子後又出現，接著追蹤
+        self.dead, self._gap, self._recent = False, (0, 0), []
+        return True
+
+    def update(self, now, percent, confirmed, own=True):
+        """own：畫面上是不是自己的船。回傳需要回報的百分比，或 None。"""
         if percent is None:
-            self._seen_since = self._below_since = None
+            self._seen_since = self._below_since = self._other_since = None
             if self.percent is not None and now - self._last_seen >= self.GONE:
-                self.reset()      # 戰鬥結束或被擊沉
+                self._stop(dead=False)      # 戰鬥結束、被擊沉或暫時被擋住
             return None
+        if confirmed:
+            if self._bar_seen is not None and now - self._bar_seen >= self.NEXT_SAME:
+                self._gap = (now - self._bar_seen, now)
+            self._bar_seen = now
         if self.percent is None:
             if not confirmed:
                 self._seen_since = None
                 return None
-            if self._seen_since is None:
-                self._seen_since = now
-            if now - self._seen_since < self.ADOPT:
+            if not self._find(now, percent, own):
                 return None
-            # 剛找到血條：已經到達的門檻不補報，避免中途開啟程式時誤報
-            self._fired = {t: now for t in self._reached(percent)}
+        elif not own or percent > self._most(now):
+            self._below_since = None
+            if self._other_since is None:
+                self._other_since = now
+            if now - self._other_since >= self.ADOPT:
+                self._stop(dead=True)
+            return None
+        self._other_since = None
         self.percent, self._last_seen = percent, now
+        self._recent = [p for p in self._recent if now - p[0] <= 2] + [(now, percent)]
         for t in [t for t in self._fired if percent >= t + self.BAND + self.REARM]:
             if now - self._fired[t] >= self.COOLDOWN:
                 del self._fired[t]
@@ -198,6 +285,11 @@ class HpTracker:
         for t in reached:
             self._fired[t] = now
         return reached[-1] if percent >= reached[-1] - self.BAND else percent
+
+    def _most(self, now):
+        """自己的血量現在最多可能是多少；用最近 2 秒的最大值，不受瞬間誤讀影響。"""
+        gap = now - self._recent[-1][0]
+        return max(p[1] for p in self._recent) + self.JUMP + min(self.HEAL * gap, 32)
 
     def _reached(self, percent):
         """已經掉進或掉過的門檻，由高到低。"""
@@ -279,6 +371,7 @@ class HpWatcher:
             self.fixed_scale = None
         self.scale = None
         self.stern = None     # 這場的船尾位置，用來排除背景雜訊
+        self.name = None      # 這場的船名
         self.tracker = HpTracker(thresholds)
         self.failed = False
 
@@ -286,6 +379,11 @@ class HpWatcher:
     def percent(self):
         """目前剩餘血量；不在戰鬥中為 None。"""
         return self.tracker.percent
+
+    @property
+    def watching(self):
+        """被擊沉後正在觀戰隊友。"""
+        return self.tracker.watching(time.monotonic())
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
@@ -326,21 +424,28 @@ class HpWatcher:
             self.tracker.pause(now)
             return
         searching = self.percent is None
-        percent = None
-        confirmed = False
+        percent = pixels = None
+        confirmed, own = False, True
         # 還不在戰鬥中：逐一嘗試介面縮放，找到血條與數字都符合的那個
         for scale in (self.scales(rect[3]) if searching else [self.scale]):
             frame = self._capture(grabber, rect, scale)
             reading = read_hp(frame, scale) if frame else None
-            if reading is None:
+            if reading is None or (searching and not reading.confirmed):
                 continue
-            if searching and reading.confirmed:
-                self.scale, self.stern = scale, reading.stern
-            elif searching or abs(reading.stern - self.stern) > 4 * scale:
-                continue
+            pixels = read_name(frame, scale)
+            same = self.name.matches(pixels, scale) if self.name else None
+            moved = self.stern is not None and abs(reading.stern - self.stern) > 4 * scale
+            if not searching and moved and (same or not reading.confirmed):
+                continue     # 船名沒變，只是背景雜訊讓船尾看起來移動了
+            own = not moved if same is None else same
             percent, confirmed = reading.percent, reading.confirmed
             break
-        report = self.tracker.update(now, percent, confirmed)
+        battle = self.tracker.battle
+        report = self.tracker.update(now, percent, confirmed, own)
+        if self.tracker.battle != battle:
+            self.scale, self.stern, self.name = scale, reading.stern, ShipName(pixels, scale)
+        elif self.percent is not None and percent is not None and own:
+            self.name.learn(pixels)
         if report is not None:
             self.on_report(report)
 

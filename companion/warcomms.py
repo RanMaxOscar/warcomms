@@ -41,7 +41,7 @@ if getattr(sys, 'frozen', False):  # PyInstaller 打包後：設定檔放在 exe
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, 'config.ini')
-VERSION = '0.8.1'
+VERSION = '0.8.2'
 
 events = queue.Queue()   # 背景執行緒 → 介面執行緒
 
@@ -1277,7 +1277,8 @@ class App:
         if self.hp_watch:
             percent = self.hp_watch.percent
             parts.append('自動血量：' + ('無法使用' if self.hp_watch.failed else
-                                     '等待戰鬥' if percent is None else '%d%%' % percent))
+                                     '%d%%' % percent if percent is not None else
+                                     '觀戰中，暫停回報' if self.hp_watch.watching else '等待戰鬥'))
         if self.notice:
             parts.append(self.notice)
         text = '　'.join(parts)
