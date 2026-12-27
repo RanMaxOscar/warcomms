@@ -5,3 +5,4 @@ build/
 dist/
 *.spec
 companion/config.ini
+血量紀錄/

@@ -14,18 +14,22 @@ jobs:
         with:
           python-version: '3.12'
       - name: 安裝套件
-        run: pip install pyinstaller websocket-client pystray pillow
+        run: pip install pyinstaller websocket-client certifi pystray pillow
       - name: 檢查疊加層與回報按鈕
         env:
           PYTHONUTF8: '1'
         run: python tests/overlay_smoke.py shots
+      - name: 檢查自動血量回報
+        env:
+          PYTHONUTF8: '1'
+        run: python tests/hp_smoke.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: overlay-screenshots
           path: shots
       - name: 打包夥伴程式
-        run: pyinstaller --onedir --windowed --noupx --name WarComms --add-data "mod/PnFMods/WarComms/Main.py;mod" companion/warcomms.py
+        run: pyinstaller --onedir --windowed --noupx --collect-data certifi --name WarComms --add-data "mod/PnFMods/WarComms/Main.py;mod" companion/warcomms.py
       - name: 組合發佈包
         shell: pwsh
         run: |
